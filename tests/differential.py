@@ -9,6 +9,14 @@ target = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["
 if sys.implementation.name != "cpython" or sys.version.split()[0] != target:
     sys.exit(f"Requires CPython {target}")
 cases = [
+    "d={}; b=d; b[True]=1; d['x']=2; print(d[1],len(b),b.get(4),d.get(None,3))",
+    "d={}; d[2**90]='v'; print(d[2**90]); print(d[3])",
+    "print((4,5)[-2], (1,2)[True]); print((1,)[-3])",
+    "print((1,)[2**100])", "print((1,)['a'])",
+    "def f(x: int) -> int: return x+1\nprint(f(41))",
+    "for ch in 'aб🍇'.replace('б', '蛇'): print(ord(ch))",
+    "print(ord('xx'))",
+
     "print(-7//3, 7//-3, -7%3, 7%-3, -8%-4, -5>>1, -3 & 7)",
     "print(2**100//-7, 2**100%-7, -2**100>>150, 2**100 & 7)",
     "print(9223372036854775807+1, 9223372036854775807*3, (-2**63)//-1)",

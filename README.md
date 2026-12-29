@@ -10,6 +10,12 @@ Experimental work toward Preview 1. The [CPython target](upstream.toml) identifi
 
 The default adaptive VM specializes short integer expressions in hot function loops. Use `--engine=vm` for baseline dispatch and `--stats` to print counters to stderr. [Benchmarks and optional PGO build](docs/adaptive.md) (Russian).
 
+## Benchmarks
+
+Run `benchmark/run.sh --quick --tests collatz fibonacci --only pyrs cp314`. The [Linux benchmark guide](benchmark/README.md) covers setup, shared sources, measurements and PNG/CSV/Markdown reports.
+
+The current subset also includes integer tuple indexing, int signature annotations without introspection, Unicode string iteration, ord, two-argument str.replace and empty dictionaries with scalar keys and values, lookup, assignment, len and get.
+
 ## Build and run
 
 Use stable Rust with edition 2024 support on Linux.
@@ -52,8 +58,8 @@ See [measurements and reproduction steps](docs/build-profiles.md) (Russian).
 
 - Implemented for selected cases: integer addition, subtraction, multiplication, nonnegative powers and comparisons, Unicode strings, booleans, None, assignments, if/elif/else, while, for over range, positional functions, recursion, print and string len.
 - Experimental: stack VM, local scope and errors. Range uses signed 64-bit arguments. Power and string repetition have size limits. Diagnostics lack Python tracebacks.
-- Unsupported: general division, floats, lists and dictionaries, exception handling, imports, standard library and interactive REPL.
-- Planned next: source locations, shared mutable objects, lists and exception handlers. JIT and AOT are long-term goals.
+- Unsupported: general division, floats, lists and full dictionary semantics, exception handling, imports, standard library and interactive REPL.
+- Planned next: source locations, container traversal, lists and exception handlers. JIT and AOT are long-term goals.
 
 ## Architecture and contributing
 

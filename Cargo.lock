@@ -323,6 +323,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pyrs-object"
+version = "3.14.11-pr.1"
+dependencies = [
+ "num-bigint",
+]
+
+[[package]]
 name = "pyrs-parser"
 version = "3.14.11-pr.1"
 dependencies = [
@@ -337,6 +344,7 @@ version = "3.14.11-pr.1"
 dependencies = [
  "num-bigint",
  "pyrs-bytecode",
+ "pyrs-object",
 ]
 
 [[package]]

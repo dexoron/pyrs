@@ -8,3 +8,4 @@ license = "GPL-3.0-or-later"
 [dependencies]
 pyrs-bytecode.workspace = true
 num-bigint.workspace = true
+pyrs-object.workspace = true

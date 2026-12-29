@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "bench-rust"
+version = "0.1.0"
+publish = false
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+regex = "1"
+serde_json = "1"
+
+[profile.dev]
+opt-level = 0
+debug = false
+debug-assertions = false
+incremental = false

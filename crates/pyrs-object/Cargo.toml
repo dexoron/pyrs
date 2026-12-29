@@ -1,0 +1,9 @@
+[package]
+name = "pyrs-object"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "MPL-2.0"
+
+[dependencies]
+num-bigint.workspace = true

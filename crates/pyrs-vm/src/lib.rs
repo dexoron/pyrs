@@ -2,14 +2,17 @@
 mod adaptive;
 use num_bigint::BigInt;
 use pyrs_bytecode::{Code, Instruction as I, Op};
+use pyrs_object::{Dict, Scalar as Item};
 use std::{collections::HashMap, io::Write};
 type Result<T> = std::result::Result<T, String>;
 #[derive(Clone)]
 enum Value<'a> {
     Int(BigInt),
     Small(i64),
-    Tuple(Vec<Value<'a>>),
+    Tuple(std::rc::Rc<[Value<'a>]>),
     Str(String),
+    Chars(String, usize),
+    Dict(Dict),
     Bool(bool),
     None,
     Function(usize, usize, &'a Code),
@@ -18,10 +21,30 @@ enum Value<'a> {
 }
 use Value as V;
 impl Value<'_> {
+    fn scalar(&self) -> Result<Item> {
+        Ok(match self {
+            V::Int(n) => Item::Int(n.clone()),
+            V::Small(n) => Item::Int((*n).into()),
+            V::Str(s) => Item::Str(s.clone()),
+            V::Bool(b) => Item::Bool(*b),
+            V::None => Item::None,
+            _ => return Err("NotImplementedError: non-scalar dictionary item".into()),
+        })
+    }
+    fn from_item(item: Item) -> Self {
+        match item {
+            Item::Int(n) => i64::try_from(&n).map(V::Small).unwrap_or(V::Int(n)),
+            Item::Bool(b) => V::Bool(b),
+            Item::Str(s) => V::Str(s),
+            Item::None => V::None,
+        }
+    }
+
     fn truth(&self) -> bool {
         match self {
             V::Small(n) => *n != 0,
             V::Tuple(v) => !v.is_empty(),
+            V::Dict(d) => !d.is_empty(),
             V::Int(n) => n != &BigInt::ZERO,
             V::Bool(b) => *b,
             V::None => false,
@@ -41,7 +64,7 @@ impl Value<'_> {
             V::Small(n) => n.to_string(),
             V::Tuple(v) => {
                 let mut parts = vec![];
-                for item in v {
+                for item in v.iter() {
                     if matches!(item, V::Str(_)) {
                         return Err("NotImplementedError: string repr".into());
                     }
@@ -180,6 +203,11 @@ fn builtin<'a>(name: &str, args: &[V<'a>], output: &mut impl Write) -> Result<V<
             writeln!(output, "{}", parts.join(" ")).map_err(|e| format!("OSError: {e}"))?;
             Ok(V::None)
         }
+        ("len", [V::Dict(d)]) => Ok(V::Int(d.len().into())),
+        ("ord", [V::Str(s)]) => match (s.chars().next(), s.chars().nth(1)) {
+            (Some(c), None) => Ok(V::Small(c as i64)),
+            _ => Err("TypeError: ord() expected a character".into()),
+        },
         ("len", [V::Tuple(items)]) => Ok(V::Int(items.len().into())),
         ("len", [V::Str(s)]) => Ok(V::Int(s.chars().count().into())),
         ("range", _) => {
@@ -258,13 +286,81 @@ pub fn execute_with_engine(code: &Code, output: &mut impl Write, engine: Engine)
             I::Bool(b) => V::Bool(*b),
             I::None => V::None,
             I::Small(n) => V::Small(*n),
+            I::Dict => V::Dict(Dict::default()),
+            I::SetIndex => {
+                let idx = frame.pop()?;
+                let V::Dict(d) = frame.pop()? else {
+                    return Err("TypeError: object does not support item assignment".into());
+                };
+                d.set(idx.scalar()?, frame.pop()?.scalar()?);
+                continue;
+            }
+            I::Method(name, argc) => {
+                let start = frame
+                    .stack
+                    .len()
+                    .checked_sub(*argc)
+                    .ok_or("SystemError: missing arguments")?;
+                let obj = start
+                    .checked_sub(1)
+                    .ok_or("SystemError: missing receiver")?;
+                let value = match (&frame.stack[obj], name.as_str(), &frame.stack[start..]) {
+                    (V::Dict(d), "get", [key] | [key, _]) => d
+                        .get(key.scalar()?)
+                        .map(V::from_item)
+                        .unwrap_or_else(|| frame.stack.get(start + 1).cloned().unwrap_or(V::None)),
+                    (V::Str(s), "replace", [V::Str(old), V::Str(new)]) => {
+                        if new.len() > old.len()
+                            && s.match_indices(old)
+                                .count()
+                                .saturating_mul(new.len() - old.len())
+                                .saturating_add(s.len())
+                                > 64 * 1024 * 1024
+                        {
+                            return Err("MemoryError: string too large".into());
+                        }
+                        V::Str(s.replace(old, new))
+                    }
+                    _ => return Err(format!("NotImplementedError: method {name}")),
+                };
+                frame.stack.truncate(obj);
+                value
+            }
+            I::Index => {
+                let idx = frame.pop()?;
+                let container = frame.pop()?;
+                if let V::Dict(d) = container {
+                    let item = d.get(idx.scalar()?).ok_or("KeyError: missing key")?;
+                    frame.stack.push(V::from_item(item));
+                    continue;
+                }
+                let V::Tuple(items) = container else {
+                    return Err("NotImplementedError: indexing this type".into());
+                };
+                let index = match idx {
+                    V::Small(i) => i,
+                    V::Int(n) => {
+                        i64::try_from(n).map_err(|_| "IndexError: tuple index out of range")?
+                    }
+                    V::Bool(b) => i64::from(b),
+                    _ => return Err("TypeError: tuple indices must be integers".into()),
+                };
+                let pos = if index < 0 {
+                    items.len().checked_sub(index.unsigned_abs() as usize)
+                } else {
+                    Some(index as usize)
+                };
+                pos.and_then(|i| items.get(i))
+                    .ok_or("IndexError: tuple index out of range")?
+                    .clone()
+            }
             I::Tuple(count) => {
                 let start = frame
                     .stack
                     .len()
                     .checked_sub(*count)
                     .ok_or("SystemError: missing tuple items")?;
-                V::Tuple(frame.stack.split_off(start))
+                V::Tuple(frame.stack.split_off(start).into())
             }
             I::Function(argc, slots, body) => V::Function(*argc, *slots, body),
             I::Local(slot) => {
@@ -325,6 +421,7 @@ pub fn execute_with_engine(code: &Code, output: &mut impl Write, engine: Engine)
                         "print" => V::Builtin("print"),
                         "range" => V::Builtin("range"),
                         "len" => V::Builtin("len"),
+                        "ord" => V::Builtin("ord"),
                         _ => return Err(format!("NameError: name '{n}' is not defined")),
                     }
                 }
@@ -366,12 +463,28 @@ pub fn execute_with_engine(code: &Code, output: &mut impl Write, engine: Engine)
                 continue;
             }
             I::Iter => {
+                if matches!(frame.stack.last(), Some(V::Str(_)))
+                    && let V::Str(s) = frame.pop()?
+                {
+                    frame.stack.push(V::Chars(s, 0));
+                    continue;
+                }
                 if !matches!(frame.stack.last(), Some(V::Range(..))) {
                     return Err("NotImplementedError: iterable".into());
                 }
                 continue;
             }
             I::Next(end) => {
+                if let Some(V::Chars(s, pos)) = frame.stack.last_mut() {
+                    if let Some(ch) = s[*pos..].chars().next() {
+                        *pos += ch.len_utf8();
+                        frame.stack.push(V::Str(ch.to_string()));
+                    } else {
+                        frame.stack.pop();
+                        frame.pc = *end
+                    }
+                    continue;
+                }
                 let range = frame.pop()?;
                 if !range.truth() {
                     frame.pc = *end;

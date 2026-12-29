@@ -11,6 +11,27 @@ fn name(e: &Expr) -> Result<String> {
 }
 fn expression(e: &Expr) -> Result<E> {
     Ok(match e {
+        Expr::Dict(d) if d.items.is_empty() => E::Dict,
+        Expr::Call(c)
+            if c.arguments.keywords.is_empty() && matches!(c.func.as_ref(), Expr::Attribute(_)) =>
+        {
+            let Expr::Attribute(attr) = c.func.as_ref() else {
+                return Err("NotImplementedError: attribute".into());
+            };
+            E::Method(
+                Box::new(expression(&attr.value)?),
+                attr.attr.to_string(),
+                c.arguments
+                    .args
+                    .iter()
+                    .map(expression)
+                    .collect::<Result<_>>()?,
+            )
+        }
+        Expr::Subscript(s) => E::Index(
+            Box::new(expression(&s.value)?),
+            Box::new(expression(&s.slice)?),
+        ),
         Expr::Tuple(t) => E::Tuple(t.elts.iter().map(expression).collect::<Result<_>>()?),
         Expr::If(i) => E::Conditional(
             Box::new(expression(&i.test)?),
@@ -70,6 +91,11 @@ fn expression(e: &Expr) -> Result<E> {
         _ => return Err("NotImplementedError: expression".into()),
     })
 }
+// Plain int annotations are deferred in Python 3.14. Annotation introspection
+// is outside the current subset, so no name lookup is needed at definition time.
+fn supported_hint(hint: Option<&Expr>) -> bool {
+    hint.is_none() || matches!(hint,Some(Expr::Name(n)) if n.id.as_str()=="int")
+}
 fn block(stmts: &[Stmt], function: bool) -> Result<Vec<S>> {
     stmts
         .iter()
@@ -89,7 +115,15 @@ fn block(stmts: &[Stmt], function: bool) -> Result<Vec<S>> {
                 Stmt::Pass(_) => S::Pass,
                 Stmt::Expr(e) => S::Eval(expression(&e.value)?),
                 Stmt::Assign(a) if a.targets.len() == 1 => {
-                    S::Assign(name(&a.targets[0])?, expression(&a.value)?)
+                    if let Expr::Subscript(target) = &a.targets[0] {
+                        S::SetIndex(
+                            expression(&target.value)?,
+                            expression(&target.slice)?,
+                            expression(&a.value)?,
+                        )
+                    } else {
+                        S::Assign(name(&a.targets[0])?, expression(&a.value)?)
+                    }
                 }
                 Stmt::If(i) => {
                     let mut tail = vec![];
@@ -124,16 +158,17 @@ fn block(stmts: &[Stmt], function: bool) -> Result<Vec<S>> {
                         && !f.is_async
                         && f.decorator_list.is_empty()
                         && f.type_params.is_none()
-                        && f.returns.is_none() =>
+                        && supported_hint(f.returns.as_deref()) =>
                 {
                     let p = &f.parameters;
                     if !p.posonlyargs.is_empty()
                         || !p.kwonlyargs.is_empty()
                         || p.vararg.is_some()
                         || p.kwarg.is_some()
-                        || p.args
-                            .iter()
-                            .any(|a| a.default.is_some() || a.parameter.annotation.is_some())
+                        || p.args.iter().any(|a| {
+                            a.default.is_some()
+                                || !supported_hint(a.parameter.annotation.as_deref())
+                        })
                     {
                         return Err("NotImplementedError: function signature".into());
                     }

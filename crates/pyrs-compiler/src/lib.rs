@@ -7,6 +7,11 @@ fn emit(e: &Expr, out: &mut Code) {
             .parse()
             .map(I::Small)
             .unwrap_or_else(|_| I::Int(i.clone())),
+        Expr::Index(value, index) => {
+            emit(value, out);
+            emit(index, out);
+            I::Index
+        }
         Expr::Tuple(elts) => {
             for e in elts {
                 emit(e, out)
@@ -34,6 +39,14 @@ fn emit(e: &Expr, out: &mut Code) {
             emit(b, out);
             I::Binary(*op)
         }
+        Expr::Dict => I::Dict,
+        Expr::Method(obj, name, args) => {
+            emit(obj, out);
+            for arg in args {
+                emit(arg, out)
+            }
+            I::Method(name.clone(), args.len())
+        }
         Expr::Call(f, args) => {
             emit(f, out);
             for arg in args {
@@ -51,6 +64,12 @@ fn block(body: &[Stmt], out: &mut Code) {
             Stmt::Assign(n, e) => {
                 emit(e, out);
                 out.push(I::Store(n.clone()))
+            }
+            Stmt::SetIndex(target, index, value) => {
+                emit(value, out);
+                emit(target, out);
+                emit(index, out);
+                out.push(I::SetIndex)
             }
             Stmt::Eval(e) => {
                 emit(e, out);

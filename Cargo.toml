@@ -14,6 +14,7 @@ pyrs-parser = { path = "crates/pyrs-parser" }
 pyrs-bytecode = { path = "crates/pyrs-bytecode" }
 pyrs-compiler = { path = "crates/pyrs-compiler" }
 pyrs-vm = { path = "crates/pyrs-vm" }
+pyrs-object = { path = "crates/pyrs-object" }
 
 # Optimize the whole interpreter for execution speed.
 [profile.max]

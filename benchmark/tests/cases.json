@@ -1,0 +1,62 @@
+{
+  "collatz": {
+    "entry": "longest_collatz_sequence",
+    "n": 10000,
+    "expected": "(6171, 261)"
+  },
+  "collatz_opt": {
+    "entry": "longest_collatz_sequence",
+    "n": 10000,
+    "expected": "(6171, 261)"
+  },
+  "fibonacci": {
+    "entry": "bench",
+    "n": 22,
+    "expected": "17711"
+  },
+  "mandelbrot": {
+    "entry": "bench",
+    "n": 80,
+    "expected": "94438"
+  },
+  "nbody": {
+    "entry": "bench",
+    "n": 12000,
+    "expected": "-514095"
+  },
+  "json_parse": {
+    "entry": "bench",
+    "n": 12000,
+    "expected": "2088000"
+  },
+  "binary_trees": {
+    "entry": "bench",
+    "n": 14,
+    "expected": "16383"
+  },
+  "fannkuch": {
+    "entry": "bench",
+    "n": 7,
+    "expected": "228"
+  },
+  "regex": {
+    "entry": "bench",
+    "n": 12000,
+    "expected": "36000"
+  },
+  "spectral_norm": {
+    "entry": "bench",
+    "n": 70,
+    "expected": "1274212528"
+  },
+  "hashmap": {
+    "entry": "bench",
+    "n": 80000,
+    "expected": "822330"
+  },
+  "strings": {
+    "entry": "bench",
+    "n": 25000,
+    "expected": "17400000"
+  }
+}
