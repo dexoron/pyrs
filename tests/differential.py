@@ -9,6 +9,24 @@ target = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["
 if sys.implementation.name != "cpython" or sys.version.split()[0] != target:
     sys.exit(f"Requires CPython {target}")
 cases = [
+    "a=[1,2,3]; b=a; b.append(4); print(a,a is b,a[-1]); c=b[:]; c[0]=0; print(a,c)",
+    "a=[1,2]; a[0],a[1]=a[1],a[0]; a[0]+=2; print(a)",
+    "a=b=[1.0]*3; a[-1]=2.5; print(b,len(a),int(-2.7),3/2)",
+    "print(2.0**3, -0.0, 1e-8, 1e20, 1.0/2)",
+    "print(1/0.0)", "print([1][-2])", "a=[1]; a[2]=0",
+    "print(2 and 3, 0 or 4, not [], 1<2<3, 4<3<missing, 1 or missing)",
+    "print(3<<4, ~2, 1|2, 3^7, 1 in [1,2], 'b' not in 'abc')",
+    "a={'k':1, 'v':2}; print(a['k'], 'v' in a, len(a))",
+    "import math as m\nprint(m.sqrt(9),m.sqrt(2.25))",
+    "import math\nprint(math.sqrt(-1))",
+    "import json\nprint(json.loads('[1, 2, null, true, 1.5, 123456789012345678901]'))",
+    "import re\nfor m in re.finditer('[a-z]+','ab 12 cd'): print(m.group())",
+    "for i in range(4):\n if i==1: continue\n if i==2: break\n print(i)\nelse: print(7)\nfor i in range(0): pass\nelse: print(9)",
+    "def f(n):\n s=0\n for i in range(n): s+=i*i\n return s\nprint(f(1000))",
+    "def f(n):\n s=0\n while n:\n  s=(s*s+n*n)%1000\n  n-=1\n return s\nprint(f(18))",
+    "def idx(): print(1);return 0\na=[1];a[idx()]+=3;print(a)",
+    "def f(n):\n s=0\n for i in range(n):\n  if i%2: s+=1\n  else: s-=1\n return s,i\nprint(f(201))",
+
     "d={}; b=d; b[True]=1; d['x']=2; print(d[1],len(b),b.get(4),d.get(None,3))",
     "d={}; d[2**90]='v'; print(d[2**90]); print(d[3])",
     "print((4,5)[-2], (1,2)[True]); print((1,)[-3])",

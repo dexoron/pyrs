@@ -34,8 +34,47 @@ enum Expr {
     Left(Input, Op, Input, Op, Input),
     Right(Input, Op, Input, Op, Input),
     Chain(Input, Op, Input, Op, Input, Op, Input),
+    Pair(Input, Op, Input, Input, Op, Input, Op),
+    Extended(Box<(Expr, Op, Input)>),
 }
 impl Expr {
+    fn decode(ops: &[&I]) -> Option<Self> {
+        let read = Input::decode;
+        Some(match ops {
+            [a] => Expr::Load(read(a)?),
+            [a, b, I::Binary(op)] => Expr::Binary(read(a)?, *op, read(b)?),
+            [a, b, I::Binary(op), c, I::Binary(outer)] => {
+                Expr::Left(read(a)?, *op, read(b)?, *outer, read(c)?)
+            }
+            [a, b, c, I::Binary(op), I::Binary(outer)] => {
+                Expr::Right(read(a)?, *outer, read(b)?, *op, read(c)?)
+            }
+            [a, b, I::Binary(op), c, I::Binary(mid), d, I::Binary(outer)] => {
+                Expr::Chain(read(a)?, *op, read(b)?, *mid, read(c)?, *outer, read(d)?)
+            }
+            [
+                a,
+                b,
+                I::Binary(first),
+                c,
+                d,
+                I::Binary(second),
+                I::Binary(outer),
+            ] => Self::Pair(
+                read(a)?,
+                *first,
+                read(b)?,
+                read(c)?,
+                *second,
+                read(d)?,
+                *outer,
+            ),
+            [head @ .., rhs, I::Binary(op)] if head.len() >= 7 => {
+                Self::Extended(Box::new((Self::decode(head)?, *op, read(rhs)?)))
+            }
+            _ => return None,
+        })
+    }
     fn eval(&self, locals: &[Option<V<'_>>]) -> Option<Scalar> {
         let read = |input: Input| input.read(locals);
         match *self {
@@ -47,6 +86,12 @@ impl Expr {
                 };
                 scalar_binary(n, outer, read(c)?)
             }
+            Self::Chain(a, Op::Mul, b, Op::Add, c, Op::RShift, Input::Constant(shift))
+                if (0..64).contains(&shift) =>
+            {
+                let product = read(a)?.checked_mul(read(b)?)?;
+                Some(Scalar::Int(product.checked_add(read(c)?)? >> shift))
+            }
             Self::Chain(a, op, b, middle, c, outer, d) => {
                 let Scalar::Int(n) = scalar_binary(read(a)?, op, read(b)?)? else {
                     return None;
@@ -55,6 +100,22 @@ impl Expr {
                     return None;
                 };
                 scalar_binary(n, outer, read(d)?)
+            }
+            Self::Pair(a, first, b, c, second, d, outer) => {
+                let Scalar::Int(left) = scalar_binary(read(a)?, first, read(b)?)? else {
+                    return None;
+                };
+                let Scalar::Int(right) = scalar_binary(read(c)?, second, read(d)?)? else {
+                    return None;
+                };
+                scalar_binary(left, outer, right)
+            }
+            Self::Extended(ref tail) => {
+                let (expr, op, operand) = tail.as_ref();
+                let Scalar::Int(left) = expr.eval(locals)? else {
+                    return None;
+                };
+                scalar_binary(left, *op, read(*operand)?)
             }
             Self::Right(a, outer, b, op, c) => {
                 let left = read(a)?;
@@ -79,9 +140,9 @@ impl Block {
     // Follow forward joins but never speculate across calls, writes or branches.
     fn decode(code: &[I], start: usize) -> Option<Self> {
         let mut pc = start;
-        let mut ops = [code.get(start)?; 7];
+        let mut ops = [code.get(start)?; 11];
         let mut used = 0;
-        for _ in 0..10 {
+        for _ in 0..14 {
             let ins = code.get(pc)?;
             pc += 1;
             match ins {
@@ -91,21 +152,8 @@ impl Block {
                 }
                 I::Jump(target) if *target >= pc => pc = *target,
                 I::SetLocal(_) | I::JumpFalse(_) => {
-                    let read = Input::decode;
-                    let expr = match &ops[..used] {
-                        [a] => Expr::Load(read(a)?),
-                        [a, b, I::Binary(op)] => Expr::Binary(read(a)?, *op, read(b)?),
-                        [a, b, I::Binary(op), c, I::Binary(outer)] => {
-                            Expr::Left(read(a)?, *op, read(b)?, *outer, read(c)?)
-                        }
-                        [a, b, c, I::Binary(op), I::Binary(outer)] => {
-                            Expr::Right(read(a)?, *outer, read(b)?, *op, read(c)?)
-                        }
-                        [a, b, I::Binary(op), c, I::Binary(mid), d, I::Binary(outer)] => {
-                            Expr::Chain(read(a)?, *op, read(b)?, *mid, read(c)?, *outer, read(d)?)
-                        }
-                        _ => return None,
-                    };
+                    let expr = Expr::decode(&ops[..used])?;
+
                     let exit = match ins {
                         I::SetLocal(slot) => Exit::Store(*slot),
                         I::JumpFalse(target) => Exit::Branch(*target),

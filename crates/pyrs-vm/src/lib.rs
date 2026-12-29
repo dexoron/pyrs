@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 mod adaptive;
+mod modules;
+mod numeric;
+mod sequence;
+use pyrs_bytecode::Unary;
+use pyrs_object::{Array, List};
 #[cfg(feature = "cranelift")]
 mod jit;
 use num_bigint::BigInt;
@@ -11,6 +16,16 @@ type Result<T> = std::result::Result<T, String>;
 enum Value<'a> {
     Int(BigInt),
     Small(i64),
+    Float(f64),
+    Module(&'a str),
+    Matches(std::rc::Rc<std::cell::RefCell<modules::Matches>>),
+    Match(String),
+    Slice,
+    List(List),
+    Integers(Array<i64>),
+    Floats(Array<f64>),
+    ListIter(List, usize),
+    Char(char),
     Tuple(std::rc::Rc<[Value<'a>]>),
     Str(String),
     Chars(String, usize),
@@ -26,16 +41,20 @@ impl Value<'_> {
     fn scalar(&self) -> Result<Item> {
         Ok(match self {
             V::Int(n) => Item::Int(n.clone()),
-            V::Small(n) => Item::Int((*n).into()),
+            V::Small(n) => Item::Small(*n),
+            V::Float(x) => Item::Float(*x),
+            V::Char(c) => Item::Str(c.to_string()),
             V::Str(s) => Item::Str(s.clone()),
             V::Bool(b) => Item::Bool(*b),
             V::None => Item::None,
-            _ => return Err("NotImplementedError: non-scalar dictionary item".into()),
+            _ => return Err("NotImplementedError: non-scalar container item".into()),
         })
     }
     fn from_item(item: Item) -> Self {
         match item {
             Item::Int(n) => i64::try_from(&n).map(V::Small).unwrap_or(V::Int(n)),
+            Item::Small(n) => V::Small(n),
+            Item::Float(x) => V::Float(x),
             Item::Bool(b) => V::Bool(b),
             Item::Str(s) => V::Str(s),
             Item::None => V::None,
@@ -45,6 +64,10 @@ impl Value<'_> {
     fn truth(&self) -> bool {
         match self {
             V::Small(n) => *n != 0,
+            V::List(l) => !l.is_empty(),
+            V::Integers(a) => !a.is_empty(),
+            V::Floats(a) => !a.is_empty(),
+            V::Float(x) => *x != 0.0,
             V::Tuple(v) => !v.is_empty(),
             V::Dict(d) => !d.is_empty(),
             V::Int(n) => n != &BigInt::ZERO,
@@ -61,16 +84,67 @@ impl Value<'_> {
             _ => true,
         }
     }
+    fn repr(&self) -> Result<String> {
+        match self {
+            V::Char(c) => V::Str(c.to_string()).repr(),
+            V::Str(s) => {
+                let quote = if s.contains('\'') && !s.contains('"') {
+                    '"'
+                } else {
+                    '\''
+                };
+                let mut out = String::new();
+                out.push(quote);
+                for ch in s.chars() {
+                    match ch {
+                        '\n' => out.push_str("\\n"),
+                        '\r' => out.push_str("\\r"),
+                        '\t' => out.push_str("\\t"),
+                        '\\' => out.push_str("\\\\"),
+                        c if c == quote => {
+                            out.push('\\');
+                            out.push(c)
+                        }
+                        c if c.is_control() && c as u32 <= 255 => {
+                            out.push_str(&format!("\\x{:02x}", c as u32))
+                        }
+                        c => out.push(c),
+                    }
+                }
+                out.push(quote);
+                Ok(out)
+            }
+            _ => self.display(),
+        }
+    }
     fn display(&self) -> Result<String> {
         Ok(match self {
             V::Small(n) => n.to_string(),
+            V::Char(c) => c.to_string(),
+            V::Float(x) => {
+                let mut text = format!("{x:?}");
+                if let Some((mantissa, exponent)) = text.split_once('e') {
+                    text = format!(
+                        "{mantissa}e{:+03}",
+                        exponent
+                            .parse::<i32>()
+                            .map_err(|_| "ValueError: exponent")?
+                    );
+                }
+                text.to_lowercase()
+            }
+            V::List(l) => format!(
+                "[{}]",
+                l.snapshot()
+                    .into_iter()
+                    .map(|item| V::from_item(item).repr())
+                    .collect::<Result<Vec<_>>>()?
+                    .join(", ")
+            ),
             V::Tuple(v) => {
                 let mut parts = vec![];
                 for item in v.iter() {
-                    if matches!(item, V::Str(_)) {
-                        return Err("NotImplementedError: string repr".into());
-                    }
-                    parts.push(item.display()?);
+                    parts.push(item.repr()?);
                 }
                 format!(
                     "({}{})",
@@ -112,7 +186,11 @@ fn scalar_binary(a: i64, op: Op, b: i64) -> Option<Scalar> {
         Op::Sub => a.checked_sub(b),
         Op::Mul => a.checked_mul(b),
         Op::BitAnd => Some(a & b),
+        Op::BitOr => Some(a | b),
+        Op::BitXor => Some(a ^ b),
         Op::RShift if b >= 0 => Some(a >> b.min(63)),
+        Op::FloorDiv if b > 0 && b.count_ones() == 1 => Some(a >> b.trailing_zeros()),
+        Op::Mod if b > 0 && b.count_ones() == 1 => Some(a & (b - 1)),
         Op::FloorDiv | Op::Mod if b != 0 && !(a == i64::MIN && b == -1) => {
             let rem = a % b;
             let adjust = rem != 0 && (rem < 0) != (b < 0);
@@ -133,7 +211,82 @@ fn scalar_binary(a: i64, op: Op, b: i64) -> Option<Scalar> {
     n.map(Scalar::Int)
 }
 fn binary<'a>(a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> {
+    if matches!(op, Op::Is | Op::IsNot) {
+        let equal = match (&a, &b) {
+            (V::List(l), V::List(r)) => l.identical(r),
+            (V::Integers(l), V::Integers(r)) => l.identical(r),
+            (V::Floats(l), V::Floats(r)) => l.identical(r),
+            (V::None, V::None) => true,
+            (V::None, _) | (_, V::None) => false,
+            (V::Bool(l), V::Bool(r)) => l == r,
+            (V::Tuple(l), V::Tuple(r)) => std::rc::Rc::ptr_eq(l, r),
+            _ => return Err("NotImplementedError: identity comparison".into()),
+        };
+        return Ok(V::Bool(equal != matches!(op, Op::IsNot)));
+    }
+    if matches!(op, Op::In | Op::NotIn) {
+        let found = match b {
+            V::Str(s) => match a {
+                V::Str(x) => s.contains(&x),
+                V::Char(c) => s.contains(c),
+                _ => return Err("TypeError: expected a string".into()),
+            },
+            V::Dict(d) => d
+                .get(a.scalar()?)
+                .map_err(|_| "NotImplementedError: float key")?
+                .is_some(),
+            V::List(l) => {
+                let mut found = false;
+                for item in l.snapshot() {
+                    if matches!(
+                        binary(a.clone(), Op::Eq, V::from_item(item))?,
+                        V::Bool(true)
+                    ) {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            }
+            _ => return Err("NotImplementedError: membership".into()),
+        };
+        return Ok(V::Bool(found != matches!(op, Op::NotIn)));
+    }
+    if matches!(op, Op::Eq | Op::Ne) && (matches!(a, V::None) || matches!(b, V::None)) {
+        return Ok(V::Bool(
+            (matches!(a, V::None) && matches!(b, V::None)) == matches!(op, Op::Eq),
+        ));
+    }
+    if matches!(a, V::Float(_)) || matches!(b, V::Float(_)) {
+        return numeric::float_op(numeric::number(&a)?, op, numeric::number(&b)?);
+    }
     match (a, b) {
+        (V::Char(c), b) => binary(V::Str(c.to_string()), op, b),
+        (a, V::Char(c)) => binary(a, op, V::Str(c.to_string())),
+        (V::Bool(b), r) => binary(V::Small(i64::from(b)), op, r),
+        (l, V::Bool(b)) => binary(l, op, V::Small(i64::from(b))),
+
+        (V::Small(a), V::Small(b)) if matches!(op, Op::Div) => {
+            numeric::float_op(a as f64, op, b as f64)
+        }
+        (V::List(l), V::Small(n)) | (V::Small(n), V::List(l)) if matches!(op, Op::Mul) => {
+            let mut items = vec![];
+            if n > 0 && !l.is_empty() {
+                let n = usize::try_from(n).map_err(|_| "OverflowError: repeat count")?;
+                if l.len().saturating_mul(n) > 2_000_000 {
+                    return Err("MemoryError: list too large".into());
+                }
+                let values = l.snapshot();
+                for _ in 0..n {
+                    items.extend_from_slice(&values)
+                }
+            }
+            Ok(V::List(List::new(items)))
+        }
+        (V::Str(a), V::Str(b)) if matches!(op, Op::Eq | Op::Ne) => {
+            Ok(V::Bool((a == b) == matches!(op, Op::Eq)))
+        }
+
         (V::Small(a), V::Small(b)) => {
             if let Some(value) = small_binary(a, op, b) {
                 return Ok(value);
@@ -147,6 +300,18 @@ fn binary<'a>(a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> {
             Op::Sub => V::Int(a - b),
             Op::Mul => V::Int(a * b),
             Op::BitAnd => V::Int(a & b),
+            Op::BitOr => V::Int(a | b),
+            Op::BitXor => V::Int(a ^ b),
+            Op::LShift => {
+                if b < BigInt::ZERO {
+                    return Err("ValueError: negative shift count".into());
+                }
+                let shift = u64::try_from(b).map_err(|_| "OverflowError: shift count")?;
+                if shift > 16_000_000 {
+                    return Err("MemoryError: shift too large".into());
+                }
+                V::Int(a << shift)
+            }
             Op::RShift => {
                 if b < BigInt::ZERO {
                     return Err("ValueError: negative shift count".into());
@@ -176,13 +341,20 @@ fn binary<'a>(a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> {
             Op::Div if b == BigInt::ZERO => {
                 return Err("ZeroDivisionError: division by zero".into());
             }
-            Op::Div => return Err("NotImplementedError: floating point division".into()),
+            Op::Div => {
+                return numeric::float_op(
+                    numeric::number(&V::Int(a))?,
+                    op,
+                    numeric::number(&V::Int(b))?,
+                );
+            }
             Op::Lt => V::Bool(a < b),
             Op::Le => V::Bool(a <= b),
             Op::Gt => V::Bool(a > b),
             Op::Ge => V::Bool(a >= b),
             Op::Eq => V::Bool(a == b),
             Op::Ne => V::Bool(a != b),
+            _ => return Err("NotImplementedError: integer operation".into()),
         }),
         (V::Str(a), V::Str(b)) if matches!(op, Op::Add) => Ok(V::Str(a + &b)),
         (V::Str(s), V::Int(n)) | (V::Int(n), V::Str(s)) if matches!(op, Op::Mul) => {
@@ -205,6 +377,24 @@ fn builtin<'a>(name: &str, args: &[V<'a>], output: &mut impl Write) -> Result<V<
             writeln!(output, "{}", parts.join(" ")).map_err(|e| format!("OSError: {e}"))?;
             Ok(V::None)
         }
+        ("list", []) => Ok(V::List(List::default())),
+        ("list", [arg]) => Ok(V::List(sequence::list(arg.clone())?)),
+        ("int", [V::Small(n)]) => Ok(V::Small(*n)),
+        ("int", [V::Float(x)]) if *x >= i64::MIN as f64 && *x < 9223372036854775808.0 => {
+            Ok(V::Small(*x as i64))
+        }
+        ("int", [arg]) => Ok(V::from_item(Item::Int(numeric::integer(arg)?))),
+        ("float", [V::Str(s)]) => s
+            .trim()
+            .parse::<f64>()
+            .map(V::Float)
+            .map_err(|_| "ValueError: invalid float".into()),
+        ("float", [arg]) => Ok(V::Float(numeric::number(arg)?)),
+        ("len", [V::Integers(a)]) => Ok(V::Small(a.len() as i64)),
+        ("len", [V::Floats(a)]) => Ok(V::Small(a.len() as i64)),
+        ("len", [V::List(l)]) => Ok(V::Small(l.len() as i64)),
+        ("len", [V::Char(_)]) => Ok(V::Small(1)),
+        ("ord", [V::Char(c)]) => Ok(V::Small(*c as i64)),
         ("len", [V::Dict(d)]) => Ok(V::Int(d.len().into())),
         ("ord", [V::Str(s)]) => match (s.chars().next(), s.chars().nth(1)) {
             (Some(c), None) => Ok(V::Small(c as i64)),
@@ -338,14 +528,98 @@ fn dispatch(program: &mut Program<'_>, output: &mut impl Write) -> Result<Stats>
             I::Bool(b) => V::Bool(*b),
             I::None => V::None,
             I::Small(n) => V::Small(*n),
-            I::Dict => V::Dict(Dict::default()),
-            I::SetIndex => {
-                let idx = frame.pop()?;
-                let V::Dict(d) = frame.pop()? else {
-                    return Err("TypeError: object does not support item assignment".into());
+            I::Float(x) => V::Float(*x),
+            I::ImportModule(name) => V::Module(name),
+            I::Slice => V::Slice,
+            I::Copy => frame
+                .stack
+                .last()
+                .ok_or("SystemError: missing operand")?
+                .clone(),
+            I::CopyIndex => {
+                let [.., object, index] = frame.stack.as_slice() else {
+                    return Err("SystemError: missing operands".into());
                 };
-                d.set(idx.scalar()?, frame.pop()?.scalar()?);
+                sequence::get(object.clone(), index.clone())?
+            }
+            I::StoreAugmented | I::SetIndex => {
+                let (obj, idx, val) = if matches!(ins, I::StoreAugmented) {
+                    let value = frame.pop()?;
+                    let index = frame.pop()?;
+                    (frame.pop()?, index, value)
+                } else {
+                    let index = frame.pop()?;
+                    (frame.pop()?, index, frame.pop()?)
+                };
+                sequence::set(obj, idx, val)?;
                 continue;
+            }
+            I::Unary(op) => {
+                let x = frame.pop()?;
+                match (op, x) {
+                    (Unary::Not, x) => V::Bool(!x.truth()),
+                    (Unary::Neg, V::Float(x)) => V::Float(-x),
+                    (Unary::Neg, x) => binary(V::Small(0), Op::Sub, x)?,
+                    (Unary::Pos, x @ (V::Float(_) | V::Int(_) | V::Small(_))) => x,
+                    (Unary::Pos, V::Bool(x)) => V::Small(i64::from(x)),
+                    (Unary::Invert, x @ (V::Small(_) | V::Int(_) | V::Bool(_))) => {
+                        V::Int(!numeric::integer(&x)?)
+                    }
+                    _ => return Err("TypeError: invalid unary operand".into()),
+                }
+            }
+            I::CompareNext(op, target) => {
+                let right = frame.pop()?;
+                let result = binary(frame.pop()?, *op, right.clone())?;
+                if result.truth() {
+                    right
+                } else {
+                    frame.pc = *target;
+                    result
+                }
+            }
+            I::List(count) => {
+                let start = frame
+                    .stack
+                    .len()
+                    .checked_sub(*count)
+                    .ok_or("SystemError: missing items")?;
+                V::List(List::new(
+                    frame
+                        .stack
+                        .drain(start..)
+                        .map(|v| v.scalar())
+                        .collect::<Result<_>>()?,
+                ))
+            }
+            I::Unpack(count) => {
+                let values = match frame.pop()? {
+                    V::Tuple(t) => t.to_vec(),
+                    x => sequence::list(x)?
+                        .snapshot()
+                        .into_iter()
+                        .map(V::from_item)
+                        .collect(),
+                };
+                if values.len() != *count {
+                    return Err("ValueError: incorrect number of values to unpack".into());
+                }
+                frame.stack.extend(values.into_iter().rev());
+                continue;
+            }
+            I::Dict(count) => {
+                let d = Dict::default();
+                let start = frame
+                    .stack
+                    .len()
+                    .checked_sub(count.checked_mul(2).ok_or("SystemError: invalid count")?)
+                    .ok_or("SystemError: missing items")?;
+                for pair in frame.stack[start..].as_chunks::<2>().0 {
+                    d.set(pair[0].scalar()?, pair[1].scalar()?)
+                        .map_err(|_| "NotImplementedError: float key")?;
+                }
+                frame.stack.truncate(start);
+                V::Dict(d)
             }
             I::Method(name, argc) => {
                 let start = frame
@@ -357,8 +631,30 @@ fn dispatch(program: &mut Program<'_>, output: &mut impl Write) -> Result<Stats>
                     .checked_sub(1)
                     .ok_or("SystemError: missing receiver")?;
                 let value = match (&frame.stack[obj], name.as_str(), &frame.stack[start..]) {
+                    (V::Module("pyrs"), kind @ ("i64array" | "f64array"), [size]) => {
+                        sequence::array(kind, size)?
+                    }
+                    (V::Module("json"), "loads", [V::Str(text)]) => modules::loads(text)?,
+                    (V::Module("re"), "finditer", [V::Str(pattern), V::Str(text)]) => {
+                        V::Matches(std::rc::Rc::new(std::cell::RefCell::new(
+                            modules::Matches::new(pattern, text)?,
+                        )))
+                    }
+                    (V::Match(text), "group", [] | [V::Small(0)]) => V::Str(text.clone()),
+                    (V::Module("math"), "sqrt", [x]) => {
+                        let x = numeric::number(x)?;
+                        if x < 0.0 {
+                            return Err("ValueError: math domain error".into());
+                        }
+                        V::Float(x.sqrt())
+                    }
+                    (V::List(l), "append", [x]) => {
+                        l.append(x.scalar()?);
+                        V::None
+                    }
                     (V::Dict(d), "get", [key] | [key, _]) => d
                         .get(key.scalar()?)
+                        .map_err(|_| "NotImplementedError: float key")?
                         .map(V::from_item)
                         .unwrap_or_else(|| frame.stack.get(start + 1).cloned().unwrap_or(V::None)),
                     (V::Str(s), "replace", [V::Str(old), V::Str(new)]) => {
@@ -379,32 +675,8 @@ fn dispatch(program: &mut Program<'_>, output: &mut impl Write) -> Result<Stats>
                 value
             }
             I::Index => {
-                let idx = frame.pop()?;
-                let container = frame.pop()?;
-                if let V::Dict(d) = container {
-                    let item = d.get(idx.scalar()?).ok_or("KeyError: missing key")?;
-                    frame.stack.push(V::from_item(item));
-                    continue;
-                }
-                let V::Tuple(items) = container else {
-                    return Err("NotImplementedError: indexing this type".into());
-                };
-                let index = match idx {
-                    V::Small(i) => i,
-                    V::Int(n) => {
-                        i64::try_from(n).map_err(|_| "IndexError: tuple index out of range")?
-                    }
-                    V::Bool(b) => i64::from(b),
-                    _ => return Err("TypeError: tuple indices must be integers".into()),
-                };
-                let pos = if index < 0 {
-                    items.len().checked_sub(index.unsigned_abs() as usize)
-                } else {
-                    Some(index as usize)
-                };
-                pos.and_then(|i| items.get(i))
-                    .ok_or("IndexError: tuple index out of range")?
-                    .clone()
+                let index = frame.pop()?;
+                sequence::get(frame.pop()?, index)?
             }
             I::Tuple(count) => {
                 let start = frame
@@ -474,6 +746,9 @@ fn dispatch(program: &mut Program<'_>, output: &mut impl Write) -> Result<Stats>
                         "range" => V::Builtin("range"),
                         "len" => V::Builtin("len"),
                         "ord" => V::Builtin("ord"),
+                        "list" => V::Builtin("list"),
+                        "int" => V::Builtin("int"),
+                        "float" => V::Builtin("float"),
                         _ => return Err(format!("NameError: name '{n}' is not defined")),
                     }
                 }
@@ -483,6 +758,17 @@ fn dispatch(program: &mut Program<'_>, output: &mut impl Write) -> Result<Stats>
                 continue;
             }
             I::Binary(op) => {
+                if let [.., V::Float(a), V::Float(b)] = frame.stack.as_slice()
+                    && matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div)
+                {
+                    let result = numeric::float_op(*a, *op, *b)?;
+                    frame.stack.pop();
+                    *frame
+                        .stack
+                        .last_mut()
+                        .ok_or("SystemError: missing operand")? = result;
+                    continue;
+                }
                 // Keep the result in the left operand slot without moving two owned values.
                 if let [.., V::Small(a), V::Small(b)] = frame.stack.as_slice()
                     && let Some(result) = small_binary(*a, *op, *b)
@@ -507,6 +793,7 @@ fn dispatch(program: &mut Program<'_>, output: &mut impl Write) -> Result<Stats>
                         *pc,
                         frame.pc - 1,
                         &mut frame.locals,
+                        &mut frame.stack,
                         &mut stats,
                     )
                 {
@@ -523,6 +810,12 @@ fn dispatch(program: &mut Program<'_>, output: &mut impl Write) -> Result<Stats>
                     };
                 continue;
             }
+            I::JumpTrue(pc) => {
+                if frame.pop()?.truth() {
+                    frame.pc = *pc
+                }
+                continue;
+            }
             I::JumpFalse(pc) => {
                 if !frame.pop()?.truth() {
                     frame.pc = *pc
@@ -530,6 +823,15 @@ fn dispatch(program: &mut Program<'_>, output: &mut impl Write) -> Result<Stats>
                 continue;
             }
             I::Iter => {
+                if matches!(frame.stack.last(), Some(V::Matches(_))) {
+                    continue;
+                }
+                if let Some(V::List(l)) = frame.stack.last_mut() {
+                    let iter = V::ListIter(l.clone(), 0);
+                    frame.pop()?;
+                    frame.stack.push(iter);
+                    continue;
+                }
                 if matches!(frame.stack.last(), Some(V::Str(_)))
                     && let V::Str(s) = frame.pop()?
                 {
@@ -542,10 +844,30 @@ fn dispatch(program: &mut Program<'_>, output: &mut impl Write) -> Result<Stats>
                 continue;
             }
             I::Next(end) => {
+                if let Some(V::Matches(matches)) = frame.stack.last_mut() {
+                    let item = matches.borrow_mut().next()?;
+                    if let Some(item) = item {
+                        frame.stack.push(item)
+                    } else {
+                        frame.stack.pop();
+                        frame.pc = *end
+                    }
+                    continue;
+                }
+                if let Some(V::ListIter(l, pos)) = frame.stack.last_mut() {
+                    if let Some(item) = l.get(*pos) {
+                        *pos += 1;
+                        frame.stack.push(V::from_item(item))
+                    } else {
+                        frame.stack.pop();
+                        frame.pc = *end
+                    }
+                    continue;
+                }
                 if let Some(V::Chars(s, pos)) = frame.stack.last_mut() {
                     if let Some(ch) = s[*pos..].chars().next() {
                         *pos += ch.len_utf8();
-                        frame.stack.push(V::Str(ch.to_string()));
+                        frame.stack.push(V::Char(ch));
                     } else {
                         frame.stack.pop();
                         frame.pc = *end

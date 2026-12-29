@@ -58,5 +58,11 @@
     "entry": "bench",
     "n": 25000,
     "expected": "17400000"
+  },
+  "range_sum": {
+    "entry": "bench",
+    "n": 200000,
+    "expected": "2666646666700000",
+    "optional": true
   }
 }

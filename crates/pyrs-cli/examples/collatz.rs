@@ -19,7 +19,7 @@ fn main() -> Result<(), String> {
     module.extend(pyrs_parser::parse(&format!(
         "print(longest_collatz_sequence({limit}))"
     ))?);
-    let code = pyrs_compiler::compile(&module);
+    let code = pyrs_compiler::compile(&module)?;
     for _ in 0..runs {
         let mut output = vec![];
         let now = Instant::now();

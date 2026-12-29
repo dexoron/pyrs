@@ -3,7 +3,7 @@
 | Files | SPDX expression |
 | --- | --- |
 | pyrs-cli, pyrs-compiler, pyrs-vm, pyrs-jit-cranelift, test harness and build configuration | GPL-3.0-or-later |
-| pyrs-parser (adapter), pyrs-object | MPL-2.0 |
+| pyrs-parser (adapter), pyrs-object, python/pyrs | MPL-2.0 |
 | pyrs-ast, pyrs-bytecode, examples | MIT OR Apache-2.0 |
 | Original documentation | CC-BY-4.0 |
 

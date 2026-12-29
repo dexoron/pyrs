@@ -47,6 +47,14 @@ def version(cmd, **kwargs):
         return None
 
 
+def load_snapshot(cpu):
+    path = Path(f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq")
+    return {
+        "load_average": os.getloadavg(),
+        "cpu_khz": int(path.read_text()) if path.exists() else None,
+    }
+
+
 def metadata(args, cases):
     cpu = next(
         (
@@ -78,6 +86,7 @@ def metadata(args, cases):
         except (OSError, sp.SubprocessError):
             versions[k] = None
     return {
+        "load_start": load_snapshot(args.cpu),
         "started": datetime.now().astimezone().isoformat(),
         "os": platform.platform(),
         "cpu": cpu,
@@ -172,7 +181,11 @@ def main():
     ]
     if not keys:
         ap.error("no matching runtimes")
-    cases = {k: v for k, v in cases.items() if not args.tests or k in args.tests}
+    cases = {
+        k: v
+        for k, v in cases.items()
+        if (k in args.tests if args.tests else not v.get("optional"))
+    }
     while True:
         folder = BASE / "result" / datetime.now().strftime("%Y-%m-%d_%H:%M:%S")
         try:
@@ -206,6 +219,14 @@ def main():
                 "status": "unavailable",
             }
             log = logs / f"{key}-{name}.stderr"
+            if (
+                case.get("optional")
+                and key not in PYRS
+                and key.split("-")[0] in ("c", "cpp", "go", "rust", "java", "hotspot")
+            ):
+                row["reason"] = "Python-only workload"
+                rows.append(row)
+                continue
             try:
                 if key == "pyrs-aot":
                     row["reason"] = "Backend not implemented"
@@ -283,6 +304,7 @@ def main():
                     flush=True,
                 )
     scratch.cleanup()
+    env["load_end"] = load_snapshot(args.cpu)
     env["finished"] = datetime.now().astimezone().isoformat()
     dump(folder / "environment.json", env)
     from report.render import render

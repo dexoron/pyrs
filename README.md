@@ -12,7 +12,7 @@ The default adaptive VM specializes short integer expressions in hot function lo
 
 ## Experimental Cranelift JIT
 
-The optional JIT compiles eligible integer loops inside functions. The default build still uses the adaptive VM. Run the same script with `--engine=vm`, `--engine=adaptive` or `--engine=cranelift` in a JIT-enabled build. The last option also accepts `--engine=jit`. Check `jit_entries` for successful native executions.
+The optional JIT compiles eligible integer while loops and unit-step range loops inside functions. The default build still uses the adaptive VM. Run the same script with `--engine=vm`, `--engine=adaptive` or `--engine=cranelift` in a JIT-enabled build. The last option also accepts `--engine=jit`. Check `jit_entries` for successful native executions.
 
 ```sh
 cargo run --locked -p pyrs-cli --features cranelift -- --engine=jit --stats examples/jit_loop.py
@@ -23,9 +23,11 @@ benchmark/run.sh --suite native --quick --tests collatz collatz_opt mandelbrot
 
 ## Benchmarks
 
+[Optional numeric arrays](docs/pyrs-library-ru.md) (Russian).
+
 Run `benchmark/run.sh --quick --tests collatz fibonacci --only pyrs cp314`. The [Linux benchmark guide](benchmark/README.md) covers setup, shared sources, measurements and PNG/CSV/Markdown reports.
 
-The current subset also includes integer tuple indexing, int signature annotations without introspection, Unicode string iteration, ord, two-argument str.replace and empty dictionaries with scalar keys and values, lookup, assignment, len and get.
+The current subset includes scalar lists and dictionaries, tuple indexing, unpacking, full-copy slices, Unicode iteration and basic floating-point arithmetic. The built-in modules expose math.sqrt, json.loads for scalars and flat arrays, and re.finditer for a subset of patterns. See the [development plan](docs/plan-ru.md) and [core design](docs/adr/0005-core-ru.md) in Russian.
 
 ## Build and run
 
@@ -69,8 +71,8 @@ See [measurements and reproduction steps](docs/build-profiles.md) (Russian).
 
 - Implemented for selected cases: integer addition, subtraction, multiplication, nonnegative powers and comparisons, Unicode strings, booleans, None, assignments, if/elif/else, while, for over range, positional functions, recursion, print and string len.
 - Experimental: stack VM, local scope and errors. Range uses signed 64-bit arguments. Power and string repetition have size limits. Diagnostics lack Python tracebacks.
-- Unsupported: general division, floats, lists and full dictionary semantics, exception handling, imports, standard library and interactive REPL.
-- Planned next: source locations, container traversal, lists and exception handlers. Wider JIT coverage and AOT remain future work.
+- Unsupported: nested mutable containers, full slices, exception handling, general imports, most of the standard library and interactive REPL.
+- Planned next: source locations, container traversal, ordered dictionaries and exception handlers. Wider JIT coverage and AOT remain future work.
 
 ## Architecture and contributing
 

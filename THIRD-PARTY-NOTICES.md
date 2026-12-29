@@ -10,3 +10,6 @@ redistribution requirements before distributing binaries.
 The optional Cranelift backend uses cranelift-codegen, cranelift-frontend,
 cranelift-module and cranelift-jit from the Wasmtime project, distributed
 under Apache-2.0 WITH LLVM-exception. See Cargo.lock for pinned versions.
+
+The built-in re and json subsets use regex 1.13.2 and serde_json 1.0.157.
+Both crates are available under MIT OR Apache-2.0. See Cargo.lock for dependencies.

@@ -1,86 +1,199 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use pyrs_ast::{Expr, Stmt};
+use pyrs_ast::{Expr, Stmt, Target};
 use pyrs_bytecode::{Code, Instruction as I};
-fn emit(e: &Expr, out: &mut Code) {
+type Result<T> = std::result::Result<T, String>;
+fn emit(e: &Expr, out: &mut Code) -> Result<()> {
     let op = match e {
         Expr::Int(i) => i
             .parse()
             .map(I::Small)
             .unwrap_or_else(|_| I::Int(i.clone())),
         Expr::Index(value, index) => {
-            emit(value, out);
-            emit(index, out);
+            emit(value, out)?;
+            emit(index, out)?;
             I::Index
         }
         Expr::Tuple(elts) => {
             for e in elts {
-                emit(e, out)
+                emit(e, out)?
             }
             I::Tuple(elts.len())
         }
         Expr::Conditional(test, yes, no) => {
-            emit(test, out);
+            emit(test, out)?;
             let branch = out.len();
             out.push(I::JumpFalse(0));
-            emit(yes, out);
+            emit(yes, out)?;
             let end = out.len();
             out.push(I::Jump(0));
             out[branch] = I::JumpFalse(out.len());
-            emit(no, out);
+            emit(no, out)?;
             out[end] = I::Jump(out.len());
-            return;
+            return Ok(());
         }
         Expr::Str(s) => I::Str(s.clone()),
         Expr::Bool(b) => I::Bool(*b),
         Expr::None => I::None,
         Expr::Name(n) => I::Load(n.clone()),
         Expr::Binary(a, op, b) => {
-            emit(a, out);
-            emit(b, out);
+            emit(a, out)?;
+            emit(b, out)?;
             I::Binary(*op)
         }
-        Expr::Dict => I::Dict,
+        Expr::Float(n) => I::Float(*n),
+        Expr::List(items) => {
+            for item in items {
+                emit(item, out)?
+            }
+            I::List(items.len())
+        }
+        Expr::Dict(items) => {
+            for (k, v) in items {
+                emit(k, out)?;
+                emit(v, out)?
+            }
+            I::Dict(items.len())
+        }
+        Expr::Unary(op, value) => {
+            emit(value, out)?;
+            I::Unary(*op)
+        }
+        Expr::Slice(None, None, None) => I::Slice,
+        Expr::And(a, b) | Expr::Or(a, b) => {
+            emit(a, out)?;
+            out.push(I::Copy);
+            let jump = out.len();
+            out.push(I::Pop);
+            out.push(I::Pop);
+            emit(b, out)?;
+            out[jump] = if matches!(e, Expr::And(..)) {
+                I::JumpFalse(out.len())
+            } else {
+                I::JumpTrue(out.len())
+            };
+            return Ok(());
+        }
+        Expr::Compare(a, rest) => {
+            emit(a, out)?;
+            let mut jumps = vec![];
+            for (i, (op, right)) in rest.iter().enumerate() {
+                emit(right, out)?;
+                if i + 1 == rest.len() {
+                    out.push(I::Binary(*op))
+                } else {
+                    jumps.push((out.len(), *op));
+                    out.push(I::CompareNext(*op, 0))
+                }
+            }
+            for (pc, op) in jumps {
+                out[pc] = I::CompareNext(op, out.len())
+            }
+            return Ok(());
+        }
         Expr::Method(obj, name, args) => {
-            emit(obj, out);
+            emit(obj, out)?;
             for arg in args {
-                emit(arg, out)
+                emit(arg, out)?
             }
             I::Method(name.clone(), args.len())
         }
-        Expr::Call(f, args) => {
-            emit(f, out);
+        Expr::Call(f, args, kw) if kw.is_empty() => {
+            emit(f, out)?;
             for arg in args {
-                emit(arg, out)
+                emit(arg, out)?
             }
             I::Call(args.len())
         }
+        _ => return Err("NotImplementedError: expression in compiler".into()),
     };
-    out.push(op)
+    out.push(op);
+    Ok(())
 }
-fn block(body: &[Stmt], out: &mut Code) {
+fn store(target: &Target, out: &mut Code) -> Result<()> {
+    match target {
+        Target::Name(n) => out.push(I::Store(n.clone())),
+        Target::Index(obj, index) => {
+            emit(obj, out)?;
+            emit(index, out)?;
+            out.push(I::SetIndex)
+        }
+        Target::Tuple(items) => {
+            out.push(I::Unpack(items.len()));
+            for item in items {
+                store(item, out)?
+            }
+        }
+        _ => return Err("NotImplementedError: attribute assignment".into()),
+    }
+    Ok(())
+}
+struct Loop {
+    start: usize,
+    iterator: bool,
+    breaks: Vec<usize>,
+}
+fn block(body: &[Stmt], out: &mut Code, loops: &mut Vec<Loop>) -> Result<()> {
     for stmt in body {
         match stmt {
             Stmt::Pass => {}
-            Stmt::Assign(n, e) => {
-                emit(e, out);
-                out.push(I::Store(n.clone()))
+            Stmt::Import(module, alias)
+                if matches!(module.as_str(), "math" | "json" | "re" | "pyrs") =>
+            {
+                out.push(I::ImportModule(module.clone()));
+                out.push(I::Store(alias.as_ref().unwrap_or(module).clone()))
             }
-            Stmt::SetIndex(target, index, value) => {
-                emit(value, out);
-                emit(target, out);
-                emit(index, out);
-                out.push(I::SetIndex)
+            Stmt::Assign(targets, e) => {
+                emit(e, out)?;
+                for (i, target) in targets.iter().enumerate() {
+                    if i + 1 < targets.len() {
+                        out.push(I::Copy)
+                    }
+                    store(target, out)?;
+                }
+            }
+            Stmt::AugAssign(target, op, e) => {
+                match target {
+                    Target::Name(n) => out.push(I::Load(n.clone())),
+                    Target::Index(obj, index) => {
+                        emit(obj, out)?;
+                        emit(index, out)?;
+                        out.push(I::CopyIndex)
+                    }
+                    _ => return Err("NotImplementedError: augmented target".into()),
+                }
+                emit(e, out)?;
+                out.push(I::Binary(*op));
+                if matches!(target, Target::Index(..)) {
+                    out.push(I::StoreAugmented)
+                } else {
+                    store(target, out)?
+                }
+            }
+            Stmt::Break | Stmt::Continue => {
+                let current = loops.last_mut().ok_or("SyntaxError: outside loop")?;
+                if matches!(stmt, Stmt::Break) {
+                    if current.iterator {
+                        out.push(I::Pop)
+                    }
+                    current.breaks.push(out.len());
+                    out.push(I::Jump(0))
+                } else {
+                    out.push(I::Jump(current.start))
+                }
             }
             Stmt::Eval(e) => {
-                emit(e, out);
+                emit(e, out)?;
                 out.push(I::Pop)
             }
             Stmt::Return(e) => {
-                emit(e, out);
+                emit(e, out)?;
                 out.push(I::Return)
             }
-            Stmt::Def(n, args, body) => {
-                let mut code = compile(body);
+            Stmt::Def(f)
+                if f.defaults.is_empty() && f.decorators.is_empty() && f.vararg.is_none() =>
+            {
+                let (n, args) = (&f.name, &f.params);
+                let mut code = compile(&f.body)?;
                 // Python binds a name throughout the function, even before its first assignment.
                 let mut names: std::collections::HashMap<_, _> = args
                     .iter()
@@ -112,41 +225,59 @@ fn block(body: &[Stmt], out: &mut Code) {
                 out.push(I::Store(n.clone()))
             }
             Stmt::If(test, yes, no) => {
-                emit(test, out);
+                emit(test, out)?;
                 let branch = out.len();
                 out.push(I::JumpFalse(0));
-                block(yes, out);
+                block(yes, out, loops)?;
                 let end = out.len();
                 out.push(I::Jump(0));
                 out[branch] = I::JumpFalse(out.len());
-                block(no, out);
+                block(no, out, loops)?;
                 out[end] = I::Jump(out.len());
             }
-            Stmt::While(test, body) => {
+            Stmt::While(_, body, otherwise) | Stmt::For(_, _, body, otherwise) => {
+                let iterator = matches!(stmt, Stmt::For(..));
+                if let Stmt::For(_, e, ..) = stmt {
+                    emit(e, out)?;
+                    out.push(I::Iter)
+                }
                 let start = out.len();
-                emit(test, out);
+                if let Stmt::While(test, ..) = stmt {
+                    emit(test, out)?
+                }
                 let exit = out.len();
-                out.push(I::JumpFalse(0));
-                block(body, out);
+                if let Stmt::For(target, ..) = stmt {
+                    out.push(I::Next(0));
+                    store(target, out)?
+                } else {
+                    out.push(I::JumpFalse(0))
+                }
+                loops.push(Loop {
+                    start,
+                    iterator,
+                    breaks: vec![],
+                });
+                block(body, out, loops)?;
                 out.push(I::Jump(start));
-                out[exit] = I::JumpFalse(out.len());
+                out[exit] = if iterator {
+                    I::Next(out.len())
+                } else {
+                    I::JumpFalse(out.len())
+                };
+                let current = loops.pop().expect("loop pushed before compiling its body");
+                block(otherwise, out, loops)?;
+                for pc in current.breaks {
+                    out[pc] = I::Jump(out.len())
+                }
             }
-            Stmt::For(n, e, body) => {
-                emit(e, out);
-                out.push(I::Iter);
-                let start = out.len();
-                out.push(I::Next(0));
-                out.push(I::Store(n.clone()));
-                block(body, out);
-                out.push(I::Jump(start));
-                out[start] = I::Next(out.len());
-            }
+            _ => return Err("NotImplementedError: statement in compiler".into()),
         }
     }
+    Ok(())
 }
-pub fn compile(body: &[Stmt]) -> Code {
+pub fn compile(body: &[Stmt]) -> Result<Code> {
     let mut code = vec![];
-    block(body, &mut code);
+    block(body, &mut code, &mut vec![])?;
     code.extend([I::None, I::Return]);
-    code
+    Ok(code)
 }

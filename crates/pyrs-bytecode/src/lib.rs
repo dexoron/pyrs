@@ -1,13 +1,24 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-pub use pyrs_ast::Op;
-#[derive(Debug)]
+pub use pyrs_ast::{Op, Unary};
+#[derive(Debug, Clone)]
 pub enum Instruction {
     Int(String),
     Small(i64),
     Tuple(usize),
     Index,
     SetIndex,
-    Dict,
+    Dict(usize),
+    Float(f64),
+    List(usize),
+    Unary(Unary),
+    Copy,
+    Unpack(usize),
+    CopyIndex,
+    StoreAugmented,
+    Slice,
+    ImportModule(String),
+    JumpTrue(usize),
+    CompareNext(Op, usize),
     Method(String, usize),
     Local(usize),
     SetLocal(usize),

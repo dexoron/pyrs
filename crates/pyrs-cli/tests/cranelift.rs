@@ -3,7 +3,7 @@
 use pyrs_vm::{Engine, Program, Stats};
 
 fn run(src: &str, expected: &str) -> Stats {
-    let code = pyrs_compiler::compile(&pyrs_parser::parse(src).unwrap());
+    let code = pyrs_compiler::compile(&pyrs_parser::parse(src).unwrap()).unwrap();
     let mut program = Program::new(&code, Engine::Cranelift);
     let mut out = vec![];
     let stats = program.run(&mut out).unwrap();
@@ -14,7 +14,7 @@ fn run(src: &str, expected: &str) -> Stats {
 #[test]
 fn branch_join_and_cache_reuse() {
     let src = "def f(n):\n s=0\n while n:\n  s+=(n if n & 1 else n >> 1)\n  n=n-1\n return s\nprint(f(100))";
-    let code = pyrs_compiler::compile(&pyrs_parser::parse(src).unwrap());
+    let code = pyrs_compiler::compile(&pyrs_parser::parse(src).unwrap()).unwrap();
     let mut program = Program::new(&code, Engine::Cranelift);
     for expected in [1, 0] {
         let mut out = vec![];
@@ -94,11 +94,30 @@ fn division_error_is_raised_by_the_interpreter() {
     let code = pyrs_compiler::compile(
         &pyrs_parser::parse("def f(n):\n x=0\n while n:\n  n=n-1\n  x=100//n\nprint(f(40))")
             .unwrap(),
-    );
+    )
+    .unwrap();
     let mut out = vec![];
     let error = Program::new(&code, Engine::Cranelift)
         .run(&mut out)
         .unwrap_err();
     assert!(error.starts_with("ZeroDivisionError:"));
     assert!(out.is_empty());
+}
+
+#[test]
+fn range_counter_is_independent_of_target_and_uses_vm_for_other_steps() {
+    let stats = run(
+        "def f(n,step):\n s=0\n for i in range(0,n,step):\n  s+=i*i\n  i=0\n else: s+=1\n return s,i\nprint(f(200,1),f(10,2))",
+        "(2646701, 0) (121, 0)\n",
+    );
+    assert_eq!(stats.jit_entries, 1);
+}
+
+#[test]
+fn range_overflow_replays_the_unconsumed_iterator() {
+    let stats = run(
+        "def f(n):\n s=9223372036854775700\n for i in range(n):\n  s+=1\n return s,i\nprint(f(200))",
+        "(9223372036854775900, 199)\n",
+    );
+    assert!(stats.jit_bailouts > 0);
 }

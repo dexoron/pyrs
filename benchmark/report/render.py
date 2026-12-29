@@ -14,6 +14,7 @@ from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.patches import Rectangle
 
 LABELS = {
+    "range_sum": "Sum of squares",
     "collatz": "Collatz",
     "collatz_opt": "Collatz\nfolded",
     "fibonacci": "Fibonacci",
@@ -124,6 +125,7 @@ def chart(rows, meta, path, title):
     dx = (width - x0 - 0.3) / len(names)
     label(0.38, 1.52, "RUNTIME", size=9, bold=True)
     label(2.84, 1.52, "MODE", size=9, bold=True)
+    label(4.6, 1.52, "TESTS", size=8, align="right")
     for i, name in enumerate(names):
         label(
             x0 + (i + 0.5) * dx,
@@ -144,7 +146,9 @@ def chart(rows, meta, path, title):
         if row["key"].startswith("pyrs"):
             ax.add_patch(Rectangle((0.24, y - 0.21), x0 - 0.29, 0.42, color="#19344c"))
         label(0.38, y, row["runtime"], size=9, bold=phase != "cold")
+        count = sum(v is not None for v in values)
         label(2.84, y, mode, COLORS[row["mode"]], 9)
+        label(4.6, y, f"{count}/{len(names)}", size=8, align="right")
         for i, v in enumerate(values):
             win = v is not None and v == best[i] and phase == "warm"
             color = (
@@ -434,18 +438,15 @@ def overall_ranking_chart(rows, meta, path, title):
         )
         for i in range(len(names))
     ]
+    # Only compare overall scores when every runtime completed the same tests.
     entries = []
     total = len(names)
     for row, phase, values in grid:
-        ratios = [
-            v / best[i]
-            for i, v in enumerate(values)
-            if v is not None and v > 0 and best[i] is not None and best[i] > 0
-        ]
-        if not ratios:
+        if phase != "warm" or any(v is None or v <= 0 for v in values):
             continue
+        ratios = [v / best[i] for i, v in enumerate(values)]
         gmean = math.exp(sum(math.log(r) for r in ratios) / len(ratios))
-        entries.append((row, phase, gmean, len(ratios)))
+        entries.append((row, phase, gmean, total))
     if not entries:
         # A JIT-only selection may have completed entirely in the VM.
         # Always replace the previous chart when regenerating an archive.
@@ -454,7 +455,7 @@ def overall_ranking_chart(rows, meta, path, title):
         fig.text(
             0.04,
             0.32,
-            "No eligible measurements. See report.md for skips and VM fallback.",
+            "No complete warm series. See report.md for partial results and VM fallback.",
             fontsize=11,
             color="#a9bed6",
         )
@@ -565,7 +566,7 @@ def overall_ranking_chart(rows, meta, path, title):
     fig.text(
         0.025,
         0.16 / height,
-        "Sorted from slowest (top) to fastest (bottom). Partial test counts (N/total) reflect only completed benchmarks and are not directly equivalent to full runs.",
+        "Only complete warm series are ranked. Partial results are available in the per-test charts.",
         color="#a9bed6",
         fontsize=8.8,
         fontfamily="DejaVu Sans",
@@ -585,14 +586,35 @@ def render(folder: Path):
         writer.writeheader()
         writer.writerows(rows)
     chart(rows, meta, folder / "combined.png", "py.rs    /    Runtime comparison")
+    python_rows = [r for r in rows if "A" in r["groups"]]
+    native_rows = [r for r in rows if "B" in r["groups"] or r["key"] == "hotspot"]
+    primary = python_rows or native_rows
+    title = "Python runtimes" if python_rows else "Compiled languages"
     ranking_chart(
-        rows, meta, folder / "ranking.png", "py.rs    /    Per-benchmark ranking"
+        primary, meta, folder / "ranking.png", title + "    /    Per-benchmark ranking"
     )
     overall_ranking_chart(
-        rows, meta, folder / "ranking_overall.png", "py.rs    /    Overall ranking"
+        primary,
+        meta,
+        folder / "ranking_overall.png",
+        title + "    /    Overall ranking",
     )
     images = ["combined.png", "ranking_overall.png", "ranking.png"]
     group_images = []
+    if python_rows and native_rows:
+        ranking_chart(
+            native_rows,
+            meta,
+            folder / "ranking_native.png",
+            "Compiled languages    /    Per-benchmark ranking",
+        )
+        overall_ranking_chart(
+            native_rows,
+            meta,
+            folder / "ranking_native_overall.png",
+            "Compiled languages    /    Overall ranking",
+        )
+        images.extend(["ranking_native.png", "ranking_native_overall.png"])
     for group, title in zip(
         "ABC", ["Python runtimes", "Compiled languages", "JIT cold and warm"]
     ):
@@ -623,16 +645,44 @@ def render(folder: Path):
         "",
         "## Время запроса, мс",
         "",
-        "Меньше лучше. Cold — первый вызов после готовности. Warm — медиана после прогрева. Прочерк означает отсутствие результата. Скорости разных алгоритмов не усредняются.",
+        "Меньше лучше. Cold — первый вызов после готовности. Warm — медиана после прогрева. Прочерк означает отсутствие результата. Общий рейтинг включает только прогретые серии с полным покрытием. Покрытие показывает число результатов из выбранных тестов.",
         "",
         "| Реализация | Режим | " + " | ".join(names) + " |",
         "|---|---|" + "---:|" * len(names),
     ]
+    if python_rows and native_rows:
+        position = lines.index("## Время запроса, мс")
+        lines[position:position] = [
+            "[Рейтинг компилируемых языков](ranking_native_overall.png) · [По отдельным тестам](ranking_native.png)",
+            "",
+        ]
     for row, phase, values in grid:
         lines.append(
-            f"| {row['runtime']} | {row['mode']} {phase if any(values) else '—'} | "
+            f"| {row['runtime']} | {row['mode']} {phase if any(values) else '—'} ({sum(v is not None for v in values)}/{len(names)}) | "
             + " | ".join(map(number, values))
             + " |"
+        )
+    lines.extend(
+        [
+            "",
+            "## Сборка",
+            "",
+            "| Реализация | Область | Время, мс | Размер, КиБ |",
+            "|---|---|---:|---:|",
+        ]
+    )
+    seen = set()
+    for row in rows:
+        if row.get("build_ms") is None:
+            continue
+        scope = "Весь набор" if row.get("build_scope") == "suite" else row["test"]
+        key = (row["runtime"], scope)
+        if key in seen:
+            continue
+        seen.add(key)
+        size = number(row["binary_bytes"] / 1024) if row.get("binary_bytes") else "—"
+        lines.append(
+            f"| {row['runtime']} | {scope} | {number(row['build_ms'])} | {size} |"
         )
     lines += [
         "",

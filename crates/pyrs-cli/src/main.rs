@@ -171,7 +171,13 @@ fn run(out: &mut impl Write) -> io::Result<ExitCode> {
         writeln!(out, "{ast:#?}")?;
         return Ok(ExitCode::SUCCESS);
     }
-    let code = pyrs_compiler::compile(&ast);
+    let code = match pyrs_compiler::compile(&ast) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("{e}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
     if mode == Mode::Bytecode {
         pyrs_bytecode::disassemble(&code, out)?;
     } else if mode == Mode::Run {

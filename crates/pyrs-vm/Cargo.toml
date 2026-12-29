@@ -9,6 +9,8 @@ license = "GPL-3.0-or-later"
 pyrs-bytecode.workspace = true
 num-bigint.workspace = true
 pyrs-object.workspace = true
+regex = "1.13.2"
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 
 [features]
 cranelift = ["dep:pyrs-jit-cranelift"]

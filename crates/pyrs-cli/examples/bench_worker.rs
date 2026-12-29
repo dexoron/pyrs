@@ -15,7 +15,7 @@ fn main() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let mut module = pyrs_parser::parse(&source)?;
     module.extend(pyrs_parser::parse(&format!("print({entry}({n}))"))?);
-    let code = pyrs_compiler::compile(&module);
+    let code = pyrs_compiler::compile(&module)?;
     let engine = args.next().unwrap_or_else(|| "adaptive".into()).parse()?;
     let mut program = pyrs_vm::Program::new(&code, engine);
     let mut total_ns = 0;
