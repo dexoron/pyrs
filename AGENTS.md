@@ -6,4 +6,5 @@ Respect LICENSING.md and add SPDX headers. Update both READMEs when changing beh
 Run cargo fmt --all --check, cargo clippy --workspace --all-targets -- -D warnings,
 cargo test --workspace and the differential suite described in README.md.
 Record significant design changes in docs/adr. Keep upstream.toml pinned.
-Keep this repository private. Obtain owner approval before pushing or publishing.
+Commit and push completed work to dexoron/pyrs without asking again.
+Keep this repository private. Publishing releases still requires owner approval.
