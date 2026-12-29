@@ -1,0 +1,2 @@
+[alias]
+build-native = ["build", "--profile", "max-native", "--config", "target.'cfg(all())'.rustflags=['-Ctarget-cpu=native']"]

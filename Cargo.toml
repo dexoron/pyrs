@@ -14,3 +14,23 @@ pyrs-parser = { path = "crates/pyrs-parser" }
 pyrs-bytecode = { path = "crates/pyrs-bytecode" }
 pyrs-compiler = { path = "crates/pyrs-compiler" }
 pyrs-vm = { path = "crates/pyrs-vm" }
+
+# Optimize the whole interpreter for execution speed.
+[profile.max]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+panic = "abort"
+
+# Use cargo build-native to apply target-cpu=native to dependencies too.
+[profile.max-native]
+inherits = "max"
+
+# Short edit/build cycles with dev assertions and overflow checks.
+[profile.fast]
+inherits = "dev"
+debug = 0
+incremental = true
+lto = "off"

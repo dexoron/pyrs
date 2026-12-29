@@ -17,6 +17,14 @@ cargo run -- -c 'print(2**100, "Python" * 3)'
 
 UTF-8 files, -c and standard input through EOF are supported. Use trusted input only. There is no resource isolation.
 
+## Build profiles
+
+- `cargo build --profile fast` for short development cycles without debug symbols.
+- `cargo build --profile max` for optimized execution with full LTO.
+- `cargo build-native` for the same optimizations plus CPU features of the build machine. Use this alias to enable native code generation. Only run the result on compatible CPUs.
+
+See [measurements and reproduction steps](docs/build-profiles.md) (Russian).
+
 ## Status
 
 - Implemented for selected cases: integer addition, subtraction, multiplication, nonnegative powers and comparisons, Unicode strings, booleans, None, assignments, if/elif/else, while, for over range, positional functions, recursion, print and string len.
@@ -35,6 +43,6 @@ cargo test --workspace
 python3.14 tests/differential.py target/debug/pyrs
 ```
 
-The last command requires CPython 3.14.11 and compares stdout, exit status and error class. Substitute the actual binary path for custom Cargo targets. No performance or overall compatibility claims yet.
+The last command requires CPython 3.14.11 and compares stdout, exit status and error class. Substitute the actual binary path for custom Cargo targets. The local benchmarks cover only the workloads listed in the report.
 
 [Licensing](LICENSING.md) · [Dependencies](THIRD-PARTY-NOTICES.md)
