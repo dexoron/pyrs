@@ -23,3 +23,24 @@ pub enum Instruction {
     Next(usize),
 }
 pub type Code = Vec<Instruction>;
+
+/// Format jump targets as indices into the current code object.
+pub fn disassemble(code: &[Instruction], out: &mut impl std::io::Write) -> std::io::Result<()> {
+    fn listing(
+        code: &[Instruction],
+        out: &mut impl std::io::Write,
+        indent: usize,
+    ) -> std::io::Result<()> {
+        for (pc, ins) in code.iter().enumerate() {
+            write!(out, "{:indent$}{pc:04}  ", "")?;
+            if let Instruction::Function(argc, slots, body) = ins {
+                writeln!(out, "Function(args={argc}, locals={slots})")?;
+                listing(body, out, indent + 4)?;
+            } else {
+                writeln!(out, "{ins:?}")?;
+            }
+        }
+        Ok(())
+    }
+    listing(code, out, 0)
+}

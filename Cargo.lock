@@ -308,6 +308,7 @@ dependencies = [
 name = "pyrs-cli"
 version = "3.14.11-pr.1"
 dependencies = [
+ "pyrs-bytecode",
  "pyrs-compiler",
  "pyrs-parser",
  "pyrs-vm",

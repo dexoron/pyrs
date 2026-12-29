@@ -6,6 +6,7 @@ publish.workspace = true
 license = "GPL-3.0-or-later"
 
 [dependencies]
+pyrs-bytecode.workspace = true
 pyrs-parser.workspace = true
 pyrs-compiler.workspace = true
 pyrs-vm.workspace = true

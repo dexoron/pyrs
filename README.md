@@ -23,6 +23,23 @@ cargo run -- -c 'print(2**100, "Python" * 3)'
 
 UTF-8 files, -c and standard input through EOF are supported. Use trusted input only. There is no resource isolation.
 
+## Command line
+
+Use `cargo run --` in place of `pyrs` when running from the workspace. Put options before the file, `-c CODE` or `-` (stdin until EOF).
+
+| Command | Result |
+| --- | --- |
+| `pyrs -h`, `pyrs --help` | Usage, examples and exit codes |
+| `pyrs -V`, `pyrs --version` | py.rs version, partial CPython compatibility target and selected engine |
+| `pyrs -VV`, `pyrs --version --verbose` | Also print the build target, compiler, optimization level and platform details |
+| `pyrs --check examples/fib.py` | Parse and compile the supported subset silently |
+| `pyrs --emit-ast -c 'print(6 * 7)'` | Show the internal syntax tree |
+| `pyrs --emit-bytecode examples/fib.py` | List instructions with indices local to each function |
+| `pyrs --engine=vm --stats examples/fib.py` | Execute with baseline dispatch and report counters on stderr |
+| `pyrs -- -script.py` | Run a filename beginning with a dash |
+
+Choose one inspection mode. These modes skip execution, so runtime errors such as division by zero are outside the scope of `--check`. The dumps are experimental. Exit codes are 0 for success, 1 for program errors and 2 for usage or input errors.
+
 ## Build profiles
 
 - `cargo build --profile fast` for short development cycles without debug symbols.

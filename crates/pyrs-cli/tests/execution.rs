@@ -164,3 +164,107 @@ fn engine_stats_show_specialization_and_fallback() {
         "pyrs: unsupported engine",
     );
 }
+
+fn info(args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_pyrs"))
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(output.stderr.is_empty());
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn help_and_versions() {
+    let help = info(&["-h"]);
+    assert_eq!(help, info(&["--help"]));
+    for option in [
+        "--version",
+        "--engine=vm",
+        "--stats",
+        "--check",
+        "--emit-ast",
+        "--emit-bytecode",
+    ] {
+        assert!(help.contains(option));
+    }
+    let short = info(&["-V"]);
+    assert_eq!(short, info(&["--version"]));
+    assert!(short.starts_with(concat!("py.rs ", env!("CARGO_PKG_VERSION"), "\n")));
+    let target = env!("CARGO_PKG_VERSION").split('-').next().unwrap();
+    assert!(short.contains(&format!("CPython compatibility target: {target}")));
+    assert!(short.contains("Execution engine: Adaptive"));
+    let long = info(&["-VV"]);
+    assert_eq!(long, info(&["--version", "--verbose"]));
+    assert_eq!(long, info(&["--verbose", "-V"]));
+    assert!(long.starts_with(&short));
+    assert!(long.contains(env!("PYRS_TARGET")));
+    assert!(long.contains(env!("PYRS_COMPILER")));
+    assert!(info(&["--engine=vm", "-V"]).contains("Execution engine: Vm"));
+}
+
+#[test]
+fn inspection_never_runs_code() {
+    let src = "def f(x): return x+1\nprint(f(41))\n1/0";
+    check(&["--check", "-c", src], 0, "", "");
+    check(&["--check", "-c", "if"], 1, "", "SyntaxError:");
+    check(
+        &["--check", "-c", "import sys"],
+        1,
+        "",
+        "NotImplementedError:",
+    );
+    let ast = info(&["--emit-ast", "-c", src]);
+    assert!(ast.contains("Def(") && ast.contains("Binary("));
+    let code = info(&["--emit-bytecode", "-c", src]);
+    assert!(code.contains("0000  Function(args=1, locals=1)"));
+    assert!(code.contains("    0000  Local(0)"));
+    assert!(code.contains("Binary(Add)"));
+    assert!(!code.lines().any(|line| line == "42"));
+}
+
+#[test]
+fn cli_errors_and_option_boundaries() {
+    for args in [
+        &["--unknown"][..],
+        &["-c"],
+        &["--verbose"],
+        &["--stats", "--check"],
+        &["--emit-ast", "--emit-bytecode"],
+    ] {
+        check(args, 2, "", "pyrs:");
+    }
+    check(&["--", "--missing.py"], 2, "", "pyrs: cannot read");
+    check(
+        &["-c", "print('--version')", "--stats"],
+        0,
+        "--version\n",
+        "",
+    );
+    check(&["-c", "-1"], 0, "", "");
+}
+
+#[test]
+fn stdin_inspection() {
+    use std::{io::Write, process::Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pyrs"))
+        .args(["--emit-bytecode", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"print(6 * 7)")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("Binary(Mul)")
+    );
+}
