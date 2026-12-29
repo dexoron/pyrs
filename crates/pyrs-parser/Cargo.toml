@@ -1,0 +1,11 @@
+[package]
+name = "pyrs-parser"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "MPL-2.0"
+
+[dependencies]
+pyrs-ast.workspace = true
+ruff_python_parser = "=0.0.25"
+ruff_python_ast = "=0.0.25"

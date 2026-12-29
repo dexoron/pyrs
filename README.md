@@ -1,0 +1,40 @@
+# py.rs
+
+Python, reimplemented in Rust. [Русский](README_ru.md)
+
+Experimental work toward Preview 1. The [CPython target](upstream.toml) identifies the test oracle. Only a small subset runs today.
+
+## Build and run
+
+Use stable Rust with edition 2024 support on Linux.
+
+```sh
+cargo build --locked
+cargo run -- --version --verbose
+cargo run -- examples/fib.py
+cargo run -- -c 'print(2**100, "Python" * 3)'
+```
+
+UTF-8 files, -c and standard input through EOF are supported. Use trusted input only. There is no resource isolation.
+
+## Status
+
+- Implemented for selected cases: integer addition, subtraction, multiplication, nonnegative powers and comparisons, Unicode strings, booleans, None, assignments, if/elif/else, while, for over range, positional functions, recursion, print and string len.
+- Experimental: stack VM, local scope and errors. Range uses signed 64-bit arguments. Power and string repetition have size limits. Diagnostics lack Python tracebacks.
+- Unsupported: general division, floats, containers, exception handling, imports, standard library and interactive REPL.
+- Planned next: source locations, shared mutable objects, lists and exception handlers. JIT and AOT are long-term goals.
+
+## Architecture and contributing
+
+The [design record](docs/adr/0001-interpreter.md) describes the Ruff adapter, independent AST, compiler, bytecode and VM. Execution requires no Python installation. Add regression cases for behavior changes and run:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+python3.14 tests/differential.py target/debug/pyrs
+```
+
+The last command requires CPython 3.14.11 and compares stdout, exit status and error class. Substitute the actual binary path for custom Cargo targets. No performance or overall compatibility claims yet.
+
+[Licensing](LICENSING.md) · [Dependencies](THIRD-PARTY-NOTICES.md)

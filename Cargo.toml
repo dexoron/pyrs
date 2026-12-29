@@ -1,0 +1,16 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "3.14.11-pr.1"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+num-bigint = "0.4"
+pyrs-ast = { path = "crates/pyrs-ast" }
+pyrs-parser = { path = "crates/pyrs-parser" }
+pyrs-bytecode = { path = "crates/pyrs-bytecode" }
+pyrs-compiler = { path = "crates/pyrs-compiler" }
+pyrs-vm = { path = "crates/pyrs-vm" }

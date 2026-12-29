@@ -1,0 +1,8 @@
+# Dependency provenance
+
+- [Ruff](https://github.com/astral-sh/ruff) parser and AST 0.0.25, MIT. Used via Cargo for lexing and parsing.
+- [num-bigint](https://github.com/rust-num/num-bigint) 0.4.8, MIT OR Apache-2.0. Integer operations.
+- [CPython](upstream.toml) is an external test oracle. No upstream files are vendored.
+
+Cargo.lock records exact transitive dependencies. Review their notices and
+redistribution requirements before distributing binaries.

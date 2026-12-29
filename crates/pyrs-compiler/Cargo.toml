@@ -1,0 +1,10 @@
+[package]
+name = "pyrs-compiler"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[dependencies]
+pyrs-ast.workspace = true
+pyrs-bytecode.workspace = true

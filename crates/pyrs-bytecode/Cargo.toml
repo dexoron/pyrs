@@ -1,0 +1,9 @@
+[package]
+name = "pyrs-bytecode"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+pyrs-ast.workspace = true
