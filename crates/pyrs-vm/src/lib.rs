@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 mod adaptive;
+#[cfg(feature = "cranelift")]
+mod jit;
 use num_bigint::BigInt;
 use pyrs_bytecode::{Code, Instruction as I, Op};
 use pyrs_object::{Dict, Scalar as Item};
@@ -258,17 +260,67 @@ pub enum Engine {
     Vm,
     #[default]
     Adaptive,
+    #[cfg(feature = "cranelift")]
+    Cranelift,
+}
+impl std::str::FromStr for Engine {
+    type Err = String;
+    fn from_str(name: &str) -> Result<Self> {
+        match name {
+            "vm" => Ok(Self::Vm),
+            "adaptive" => Ok(Self::Adaptive),
+            #[cfg(feature = "cranelift")]
+            "cranelift" | "jit" => Ok(Self::Cranelift),
+            #[cfg(not(feature = "cranelift"))]
+            "cranelift" | "jit" => {
+                Err("Cranelift requires a build with --features cranelift".into())
+            }
+            _ => Err(format!("unsupported engine {name}")),
+        }
+    }
 }
 #[derive(Default, Debug)]
 pub struct Stats {
     pub blocks_executed: u64,
     pub guard_failures: u64,
     pub frames_reused: u64,
+    pub jit_compiled: u64,
+    pub jit_rejected: u64,
+    pub jit_entries: u64,
+    pub jit_bailouts: u64,
+    pub jit_ns: u128,
 }
 pub fn execute(code: &Code, output: &mut impl Write) -> Result<()> {
     execute_with_engine(code, output, Engine::default()).map(|_| ())
 }
 pub fn execute_with_engine(code: &Code, output: &mut impl Write, engine: Engine) -> Result<Stats> {
+    Program::new(code, engine).run(output)
+}
+
+/// Retain machine code between independent runs, never Python objects.
+pub struct Program<'a> {
+    code: &'a Code,
+    engine: Engine,
+    #[cfg(feature = "cranelift")]
+    jit: jit::Cache,
+}
+impl<'a> Program<'a> {
+    pub fn new(code: &'a Code, engine: Engine) -> Self {
+        Self {
+            code,
+            engine,
+            #[cfg(feature = "cranelift")]
+            jit: Default::default(),
+        }
+    }
+    pub fn run(&mut self, output: &mut impl Write) -> Result<Stats> {
+        dispatch(self, output)
+    }
+}
+
+fn dispatch(program: &mut Program<'_>, output: &mut impl Write) -> Result<Stats> {
+    let code = program.code;
+    let engine = program.engine;
     let mut stats = Stats::default();
     let mut globals: HashMap<&str, V> = HashMap::new();
     let mut callers = Vec::new();
@@ -446,6 +498,21 @@ pub fn execute_with_engine(code: &Code, output: &mut impl Write, engine: Engine)
                 binary(frame.pop()?, *op, b)?
             }
             I::Jump(pc) => {
+                #[cfg(feature = "cranelift")]
+                if engine == Engine::Cranelift
+                    && *pc < frame.pc
+                    && !frame.locals.is_empty()
+                    && program.jit.try_loop(
+                        frame.code,
+                        *pc,
+                        frame.pc - 1,
+                        &mut frame.locals,
+                        &mut stats,
+                    )
+                {
+                    // The single native exit is the instruction after the backedge.
+                    continue;
+                }
                 frame.pc =
                     if engine == Engine::Adaptive && *pc < frame.pc && !frame.locals.is_empty() {
                         frame

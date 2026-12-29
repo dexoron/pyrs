@@ -9,3 +9,11 @@ license = "GPL-3.0-or-later"
 pyrs-bytecode.workspace = true
 num-bigint.workspace = true
 pyrs-object.workspace = true
+
+[features]
+cranelift = ["dep:pyrs-jit-cranelift"]
+
+[dependencies.pyrs-jit-cranelift]
+path = "../pyrs-jit-cranelift"
+optional = true
+features = ["backend"]

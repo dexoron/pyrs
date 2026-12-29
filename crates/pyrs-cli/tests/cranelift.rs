@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(feature = "cranelift")]
+use pyrs_vm::{Engine, Program, Stats};
+
+fn run(src: &str, expected: &str) -> Stats {
+    let code = pyrs_compiler::compile(&pyrs_parser::parse(src).unwrap());
+    let mut program = Program::new(&code, Engine::Cranelift);
+    let mut out = vec![];
+    let stats = program.run(&mut out).unwrap();
+    assert_eq!(out, expected.as_bytes());
+    stats
+}
+
+#[test]
+fn branch_join_and_cache_reuse() {
+    let src = "def f(n):\n s=0\n while n:\n  s+=(n if n & 1 else n >> 1)\n  n=n-1\n return s\nprint(f(100))";
+    let code = pyrs_compiler::compile(&pyrs_parser::parse(src).unwrap());
+    let mut program = Program::new(&code, Engine::Cranelift);
+    for expected in [1, 0] {
+        let mut out = vec![];
+        let stats = program.run(&mut out).unwrap();
+        assert_eq!(out, b"3775\n");
+        assert_eq!(stats.jit_compiled, expected);
+        assert_eq!(stats.jit_entries, 1);
+    }
+}
+
+#[test]
+fn overflow_replays_without_double_writes() {
+    let stats = run(
+        "def f(n):\n x=9223372036854775780\n while n:\n  n=n-1\n  x+=1\n return x\nprint(f(50))",
+        "9223372036854775830\n",
+    );
+    assert_eq!(stats.jit_compiled, 1);
+    assert!(stats.jit_bailouts > 0);
+}
+
+#[test]
+fn negative_division_and_shift_return_to_vm() {
+    let stats = run(
+        "def f(n):\n x=0\n while n:\n  x=(n-10)//3\n  n=n-1\n return x\nprint(f(60))",
+        "-3\n",
+    );
+    assert!(stats.jit_bailouts > 0);
+    let stats = run(
+        "def f(n):\n x=0\n while n:\n  x=1 >> n\n  n=n-1\n return x\nprint(f(100))",
+        "0\n",
+    );
+    assert!(stats.jit_bailouts > 0 && stats.jit_entries > 0);
+}
+
+#[test]
+fn unsupported_effects_are_never_replayed() {
+    let stats = run(
+        "def f(n):\n while n:\n  n=n-1\n  if n==1: print(n)\nf(40)",
+        "1\n",
+    );
+    assert_eq!(stats.jit_rejected, 1);
+    assert_eq!(stats.jit_entries, 0);
+}
+
+#[test]
+fn mixed_types_do_not_reuse_stale_native_values() {
+    let stats = run(
+        "def f(n,x):\n while n:\n  x=x+x\n  n=n-1\n return x\nprint(f(32,1), f(3,'a'))",
+        "4294967296 aaaaaaaa\n",
+    );
+    assert_eq!(stats.jit_entries, 1);
+    assert!(stats.jit_bailouts > 0);
+}

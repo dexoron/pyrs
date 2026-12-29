@@ -38,6 +38,13 @@ def verify(folder):
         if data["status"] != "ok":
             require("median_ms" not in data and data.get("reason"), pair)
             require(not data["reason"].startswith("wrong output"), pair)
+            if data["status"] == "fallback":
+                require(
+                    data["native_entries"] == 0
+                    and data["fallback_ms"]
+                    == median(data["samples_ns"][1 + warm :]) / 1e6,
+                    pair,
+                )
             continue
         ns = data["samples_ns"]
         require(len(ns) == 1 + warm + runs and all(t > 0 for t in ns), pair)
@@ -46,6 +53,8 @@ def verify(folder):
         require(data["median_ms"] == median(ns[1 + warm :]) / 1e6, pair)
         require(data["peak_kib"] > 0 and data["startup_ms"] > 0, pair)
         if data["mode"] == "JIT":
+            if data["key"].startswith("pyrs-jit"):
+                require(data["native_entries"] > 0, pair)
             require(f"{data['runtime']} | JIT cold" in report, pair)
             require(f"{data['runtime']} | JIT warm" in report, pair)
         passed += 1

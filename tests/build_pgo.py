@@ -22,7 +22,7 @@ def build(stage, option):
     )
     subprocess.run(["cargo", "build", "--locked", "--target", target,
                     "--profile", "max-native", "--target-dir", directory,
-                    "--bin", "pyrs", "--example", "collatz"], check=True, env=env)
+                    "--bin", "pyrs", "--example", "collatz", "--example", "bench_worker"], check=True, env=env)
     return directory / target / "max-native"
 
 

@@ -34,7 +34,10 @@ print(f{i}({a}, {b}))
 """)
 source = "".join(program)
 expected = subprocess.check_output([sys.executable, "-"], text=True, input=source, timeout=15)
-for engine in ("vm", "adaptive"):
+engines = ["vm", "adaptive"]
+if "--engine=cranelift" in subprocess.check_output([sys.argv[1], "--help"], text=True):
+    engines.append("cranelift")
+for engine in engines:
     actual = subprocess.check_output([sys.argv[1], f"--engine={engine}", "-"],
                                      text=True, input=source, timeout=15)
     if actual != expected:
@@ -42,4 +45,4 @@ for engine in ("vm", "adaptive"):
             if want != got:
                 sys.exit(f"{engine}: {program[i]} expected {want}, got {got}")
         sys.exit(f"{engine}: output length mismatch")
-print(f"{len(program)} generated loops x 2 engines, 0 failures")
+print(f"{len(program)} generated loops x {len(engines)} engines, 0 failures")

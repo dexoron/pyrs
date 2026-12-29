@@ -14,3 +14,6 @@ pyrs-vm.workspace = true
 [[bin]]
 name = "pyrs"
 path = "src/main.rs"
+
+[features]
+cranelift = ["pyrs-vm/cranelift"]

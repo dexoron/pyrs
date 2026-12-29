@@ -61,6 +61,7 @@ fn version(out: &mut impl Write, engine: Engine, verbose: bool) -> io::Result<()
     writeln!(out, "Execution engine: {engine:?}")?;
     if verbose {
         writeln!(out, "Implementation: pyrs")?;
+        writeln!(out, "Cranelift available: {}", cfg!(feature = "cranelift"))?;
         writeln!(out, "Architecture: {}", env::consts::ARCH)?;
         writeln!(out, "Platform: {}", env::consts::OS)?;
         writeln!(out, "Build target: {}", env!("PYRS_TARGET"))?;
@@ -85,6 +86,11 @@ fn run(out: &mut impl Write) -> io::Result<ExitCode> {
         match arg.as_str() {
             "-h" | "--help" => {
                 writeln!(out, "{HELP}")?;
+                #[cfg(feature = "cranelift")]
+                writeln!(
+                    out,
+                    "\nExperimental: --engine=cranelift (alias --engine=jit), --jit-stats"
+                )?;
                 return Ok(ExitCode::SUCCESS);
             }
             "-V" | "--version" | "-VV" => {
@@ -93,8 +99,8 @@ fn run(out: &mut impl Write) -> io::Result<ExitCode> {
             }
             "--verbose" => verbose = true,
             "--stats" => stats = true,
-            "--engine=vm" => engine = Engine::Vm,
-            "--engine=adaptive" => engine = Engine::Adaptive,
+            #[cfg(feature = "cranelift")]
+            "--jit-stats" => stats = true,
             "--check" | "--emit-ast" | "--emit-bytecode" => {
                 if mode != Mode::Run {
                     return Ok(usage("choose one inspection mode"));
@@ -114,7 +120,10 @@ fn run(out: &mut impl Write) -> io::Result<ExitCode> {
             }
             "--" => break args.next(),
             _ if arg.starts_with("--engine=") => {
-                return Ok(usage(&format!("unsupported engine {arg}")));
+                engine = match arg["--engine=".len()..].parse() {
+                    Ok(choice) => choice,
+                    Err(e) => return Ok(usage(&e)),
+                };
             }
             _ if arg.starts_with('-') && arg != "-" => {
                 return Ok(usage(&format!("unknown option {arg}")));
@@ -168,8 +177,15 @@ fn run(out: &mut impl Write) -> io::Result<ExitCode> {
     } else if mode == Mode::Run {
         match pyrs_vm::execute_with_engine(&code, out, engine) {
             Ok(s) if stats => eprintln!(
-                "engine={engine:?} blocks={} guard_failures={} frames_reused={}",
-                s.blocks_executed, s.guard_failures, s.frames_reused
+                "engine={engine:?} blocks={} guard_failures={} frames_reused={} jit_compiled={} jit_rejected={} jit_entries={} jit_bailouts={} jit_ns={}",
+                s.blocks_executed,
+                s.guard_failures,
+                s.frames_reused,
+                s.jit_compiled,
+                s.jit_rejected,
+                s.jit_entries,
+                s.jit_bailouts,
+                s.jit_ns
             ),
             Ok(_) => {}
             Err(e) => {

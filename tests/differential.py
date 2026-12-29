@@ -61,13 +61,16 @@ def run(binary, args):
     error = p.stderr.decode().strip().splitlines()
     return p.returncode, p.stdout, error[-1].split(':')[0] if error else ''
 
+engines = ["vm", "adaptive"]
+if "--engine=cranelift" in subprocess.check_output([sys.argv[1], "--help"], text=True):
+    engines.append("cranelift")
 failures = 0
 for args in [["examples/fib.py"], *[["-c", src] for src in cases]]:
     expected = run(sys.executable, args)
-    for engine in ("vm", "adaptive"):
+    for engine in engines:
         actual = run(sys.argv[1], [f"--engine={engine}", *args])
         if actual != expected:
             print(engine, args, expected, actual)
             failures += 1
-print(f"{len(cases)+1} cases x 2 engines, {failures} failures")
+print(f"{len(cases)+1} cases x {len(engines)} engines, {failures} failures")
 sys.exit(bool(failures))

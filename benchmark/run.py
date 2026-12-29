@@ -19,6 +19,8 @@ from runners.build import (
     BASE,
     BUILD,
     LANG,
+    OPTIMIZED,
+    PYRS,
     PYTHONS,
     ROOT,
     SHARED,
@@ -102,7 +104,16 @@ def metadata(args, cases):
             "imre": "--opt-level 0 --plain-native",
             "java": "-Xint",
             "hotspot": "default",
-            "pyrs": "max-native GNU",
+            "pyrs_profiles": {
+                k: {"profile": p, "engine": e} for k, (p, e) in PYRS.items()
+            },
+            "c-opt/cpp-opt": "-O3 -march=native -flto -ffp-contract=off",
+            "rust-opt": "--release",
+            "rust-native": "release fat LTO, codegen-units=1, native",
+            "go-opt": "go build",
+            "imre-opt": "--opt-level 3",
+            "codon-opt": "-release",
+            "cython-opt/mypyc-opt": "-O3 -march=native",
             "cython/mypyc": "CFLAGS=-O0 -fno-lto",
         },
     }
@@ -125,6 +136,12 @@ def main():
         metavar="DIR",
         help="render an existing result without executing code",
     )
+    ap.add_argument(
+        "--suite",
+        choices=["all", "pyrs", "native", "optimized", "base"],
+        default="all",
+        help="filter build variants (also respects --group, --only and --tests)",
+    )
     args = ap.parse_args()
     if args.report:
         from report.render import render
@@ -140,6 +157,18 @@ def main():
         for key, (groups, _, _) in TYPES.items()
         if (not args.only or key in args.only)
         and (not args.group or args.group in groups)
+        and (
+            args.suite == "all"
+            or args.suite == "pyrs"
+            and key in PYRS
+            or args.suite == "native"
+            and key in {"pyrs", "pyrs-vm", "pyrs-jit"}
+            or args.suite == "optimized"
+            and key in OPTIMIZED
+            or args.suite == "base"
+            and key not in OPTIMIZED
+            and (key not in PYRS or key == "pyrs")
+        )
     ]
     if not keys:
         ap.error("no matching runtimes")
@@ -178,7 +207,7 @@ def main():
             }
             log = logs / f"{key}-{name}.stderr"
             try:
-                if key in ("pyrs-aot", "pyrs-jit"):
+                if key == "pyrs-aot":
                     row["reason"] = "Backend not implemented"
                     continue
                 cmd, build, size = prepare(
@@ -199,9 +228,25 @@ def main():
                 row.update(
                     measure(cmd, runenv, case, args.cpu, args.warmups, args.runs, log)
                 )
-                if key in ("c", "cpp", "rust", "go", "pyrs"):
+                if (
+                    key in PYRS
+                    and PYRS[key][1] == "cranelift"
+                    and not row.get("native_entries")
+                ):
+                    row.update(
+                        status="fallback",
+                        reason="No completed native loop. VM time excluded from JIT ranking.",
+                        fallback_ms=row.pop("median_ms"),
+                    )
+                    row.pop("cold_ms")
+                    continue
+                if key.split("-")[0] in ("c", "cpp", "rust", "go", "pyrs"):
                     try:
-                        row.update(allocations(cmd, runenv, case, args.cpu, lib, key))
+                        row.update(
+                            allocations(
+                                cmd, runenv, case, args.cpu, lib, key.split("-")[0]
+                            )
+                        )
                     except (sp.SubprocessError, OSError, ValueError) as err:
                         row["allocation_error"] = str(err)
             except (OSError, sp.SubprocessError, RuntimeError, ValueError) as err:

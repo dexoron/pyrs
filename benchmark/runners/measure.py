@@ -80,6 +80,10 @@ def measure(cmd, env, case, cpu, warm, runs, log):
     tracing = re.findall(r"^(?:Tracing|Backend):\s+\d+\s+([0-9.]+)", raw, re.MULTILINE)
     if tracing:
         jit = sum(map(float, tracing)) * 1000
+    entries = metric(raw, "native_entries")
+    native_ns = metric(raw, "jit_ns")
+    if native_ns:
+        jit = native_ns / 1e6
     series = samples[1 + warm :]
     cpu_ns = (usage.ru_utime + usage.ru_stime) * 1e9
     return {
@@ -95,6 +99,7 @@ def measure(cmd, env, case, cpu, warm, runs, log):
         "cpu_ms": cpu_ns / 1e6,
         "peak_kib": int(rss.read_text().strip()),
         "jit_ms": jit,
+        "native_entries": entries,
         "samples_ns": samples,
     }
 

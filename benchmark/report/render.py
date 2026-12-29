@@ -56,6 +56,8 @@ FIELDS = [
     "build_ms",
     "build_scope",
     "jit_ms",
+    "native_entries",
+    "fallback_ms",
     "reason",
 ]
 
@@ -139,7 +141,7 @@ def chart(rows, meta, path, title):
         mode = row["mode"]
         if mode == "JIT" and any(v is not None for v in values):
             mode += " / " + phase
-        if row["key"] == "pyrs":
+        if row["key"].startswith("pyrs"):
             ax.add_patch(Rectangle((0.24, y - 0.21), x0 - 0.29, 0.42, color="#19344c"))
         label(0.38, y, row["runtime"], size=9, bold=phase != "cold")
         label(2.84, y, mode, COLORS[row["mode"]], 9)
@@ -186,7 +188,7 @@ def chart(rows, meta, path, title):
     label(
         0.38,
         height - 0.35,
-        "Color shows relative time within each test. Native kernels use reduced optimizations. JIT stays enabled.",
+        "Color shows relative time within each test. Optimization levels vary by row. JIT rows separate first and warm calls.",
         "#b4c6de",
         9,
     )
@@ -362,7 +364,7 @@ def ranking_chart(rows, meta, path, title):
         ax.set_axisbelow(True)
 
         for y, (row, phase, v) in zip(ys, entries):
-            is_pyrs = row["key"] == "pyrs"
+            is_pyrs = row["key"].startswith("pyrs")
             if is_pyrs:
                 ax.axhspan(y - 0.44, y + 0.44, color="#19344c", zorder=0)
             ax.barh(
@@ -395,7 +397,7 @@ def ranking_chart(rows, meta, path, title):
             fontfamily="DejaVu Sans",
         )
         for tick, (row, _, _) in zip(ax.get_yticklabels(), entries):
-            if row["key"] == "pyrs":
+            if row["key"].startswith("pyrs"):
                 tick.set_color("#70efd0")
                 tick.set_fontweight("bold")
             else:
@@ -492,7 +494,7 @@ def overall_ranking_chart(rows, meta, path, title):
     ax.set_axisbelow(True)
 
     for y, (row, phase, gmean, passed) in zip(ys, entries):
-        is_pyrs = row["key"] == "pyrs"
+        is_pyrs = row["key"].startswith("pyrs")
         if is_pyrs:
             ax.axhspan(y - 0.44, y + 0.44, color="#19344c", zorder=0)
         ax.barh(
@@ -505,7 +507,9 @@ def overall_ranking_chart(rows, meta, path, title):
             linewidth=1.6 if is_pyrs else 0,
             zorder=2,
         )
-        suffix = f" ({passed}/{total} tests)" if passed < total else f" ({passed}/{total})"
+        suffix = (
+            f" ({passed}/{total} tests)" if passed < total else f" ({passed}/{total})"
+        )
         ax.text(
             gmean * 1.08,
             y,
@@ -526,7 +530,7 @@ def overall_ranking_chart(rows, meta, path, title):
         fontfamily="DejaVu Sans",
     )
     for tick, (row, _, _, _) in zip(ax.get_yticklabels(), entries):
-        if row["key"] == "pyrs":
+        if row["key"].startswith("pyrs"):
             tick.set_color("#70efd0")
             tick.set_fontweight("bold")
         else:
@@ -621,7 +625,7 @@ def render(folder: Path):
         "",
         "## Ресурсы и подготовка",
         "",
-        "Все времена в мс. CPU и RSS относятся к процессу за серию. Аллокации измерены отдельно для одного запуска с одним вызовом. Для общей сборки время и размер повторяются в каждой строке. JIT — время Tracing + Backend у PyPy и счётчик компилятора HotSpot за процесс. Пустые метрики не измерены.",
+        "Все времена в мс. CPU и RSS относятся к процессу за серию. Аллокации измерены отдельно для одного запуска с одним вызовом. Для общей сборки время и размер повторяются в каждой строке. JIT — время компиляции Cranelift, Tracing + Backend у PyPy или счётчик HotSpot за процесс. Пустые метрики не измерены.",
         "",
         "| Реализация | Тест | Старт | Первый | Прогрев | σ | RSS МиБ | CPU % | Аллокации | Файл КиБ | Сборка | JIT |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -665,7 +669,7 @@ def render(folder: Path):
         "## Методика",
         "",
         "Время включает обмен одной строкой с отдельным процессом. В коротких тестах заметны накладные расходы ввода-вывода. Старт измерен до READY. Фиксированный прогрев не гарантирует стабилизацию JIT.",
-        "Установленная версия PyPy проверяется отдельно от целевой версии py.rs. Версии инструментов, флаги, входы и контрольные суммы записаны в environment.json. Сборка py.rs относится к программе измерения VM, а не к AOT-компиляции Python.",
+        "Установленная версия PyPy проверяется отдельно от целевой версии py.rs. Версии инструментов, флаги, входы и контрольные суммы записаны в environment.json. Сборка py.rs относится к измерителю VM. Рейтинг Cranelift требует выполненного нативного цикла. Число успешных входов в native_entries, время полного возврата в VM в fallback_ms.",
         "У Go указаны системные счётчики Go Mallocs. У C, C++, Rust и py.rs — вызовы malloc/calloc/realloc через glibc. Эти группы напрямую несопоставимы.",
     ]
     (folder / "report.md").write_text("\n".join(lines) + "\n")

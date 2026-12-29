@@ -6,3 +6,7 @@
 
 Cargo.lock records exact transitive dependencies. Review their notices and
 redistribution requirements before distributing binaries.
+
+The optional Cranelift backend uses cranelift-codegen, cranelift-frontend,
+cranelift-module and cranelift-jit from the Wasmtime project, distributed
+under Apache-2.0 WITH LLVM-exception. See Cargo.lock for pinned versions.

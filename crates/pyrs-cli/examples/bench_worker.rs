@@ -16,14 +16,21 @@ fn main() -> Result<(), String> {
     let mut module = pyrs_parser::parse(&source)?;
     module.extend(pyrs_parser::parse(&format!("print({entry}({n}))"))?);
     let code = pyrs_compiler::compile(&module);
+    let engine = args.next().unwrap_or_else(|| "adaptive".into()).parse()?;
+    let mut program = pyrs_vm::Program::new(&code, engine);
+    let mut total_ns = 0;
+    let mut entries = 0;
     let mut out = io::stdout().lock();
     writeln!(out, "READY").map_err(|e| e.to_string())?;
     for line in io::stdin().lock().lines() {
         if line.map_err(|e| e.to_string())? != n.to_string() {
             return Err("unexpected input".into());
         }
-        pyrs_vm::execute(&code, &mut out)?;
+        let stats = program.run(&mut out)?;
+        entries += stats.jit_entries;
+        total_ns += stats.jit_ns;
         out.flush().map_err(|e| e.to_string())?;
     }
+    eprintln!("native_entries {entries}\njit_ns {total_ns}");
     Ok(())
 }
