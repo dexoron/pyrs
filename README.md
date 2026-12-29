@@ -6,6 +6,8 @@ Python, reimplemented in Rust. [Русский](README_ru.md)
 
 Experimental work toward Preview 1. The [CPython target](upstream.toml) identifies the test oracle. Only a small subset runs today.
 
+[Collatz comparison across eight Python configurations](docs/collatz.md) (Russian). The VM supports integer //, %, &, >>, simple name +=, conditional expressions and basic tuples. String elements in printed tuples are pending.
+
 ## Build and run
 
 Use stable Rust with edition 2024 support on Linux.
@@ -31,7 +33,7 @@ See [measurements and reproduction steps](docs/build-profiles.md) (Russian).
 
 - Implemented for selected cases: integer addition, subtraction, multiplication, nonnegative powers and comparisons, Unicode strings, booleans, None, assignments, if/elif/else, while, for over range, positional functions, recursion, print and string len.
 - Experimental: stack VM, local scope and errors. Range uses signed 64-bit arguments. Power and string repetition have size limits. Diagnostics lack Python tracebacks.
-- Unsupported: general division, floats, containers, exception handling, imports, standard library and interactive REPL.
+- Unsupported: general division, floats, lists and dictionaries, exception handling, imports, standard library and interactive REPL.
 - Planned next: source locations, shared mutable objects, lists and exception handlers. JIT and AOT are long-term goals.
 
 ## Architecture and contributing

@@ -6,6 +6,10 @@ pub enum Op {
     Mul,
     Pow,
     Div,
+    FloorDiv,
+    Mod,
+    BitAnd,
+    RShift,
     Lt,
     Le,
     Gt,
@@ -21,6 +25,8 @@ pub enum Expr {
     None,
     Name(String),
     Binary(Box<Expr>, Op, Box<Expr>),
+    Tuple(Vec<Expr>),
+    Conditional(Box<Expr>, Box<Expr>, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
 }
 #[derive(Debug)]

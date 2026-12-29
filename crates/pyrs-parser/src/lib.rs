@@ -11,6 +11,12 @@ fn name(e: &Expr) -> Result<String> {
 }
 fn expression(e: &Expr) -> Result<E> {
     Ok(match e {
+        Expr::Tuple(t) => E::Tuple(t.elts.iter().map(expression).collect::<Result<_>>()?),
+        Expr::If(i) => E::Conditional(
+            Box::new(expression(&i.test)?),
+            Box::new(expression(&i.body)?),
+            Box::new(expression(&i.orelse)?),
+        ),
         Expr::Name(_) => E::Name(name(e)?),
         Expr::NoneLiteral(_) => E::None,
         Expr::BooleanLiteral(b) => E::Bool(b.value),
@@ -32,6 +38,10 @@ fn expression(e: &Expr) -> Result<E> {
                 Operator::Mult => Op::Mul,
                 Operator::Pow => Op::Pow,
                 Operator::Div => Op::Div,
+                Operator::FloorDiv => Op::FloorDiv,
+                Operator::Mod => Op::Mod,
+                Operator::BitAnd => Op::BitAnd,
+                Operator::RShift => Op::RShift,
                 _ => return Err("NotImplementedError: operator".into()),
             },
             Box::new(expression(&b.right)?),
@@ -65,6 +75,17 @@ fn block(stmts: &[Stmt], function: bool) -> Result<Vec<S>> {
         .iter()
         .map(|s| {
             Ok(match s {
+                Stmt::AugAssign(a) if a.op == Operator::Add => {
+                    let n = name(&a.target)?;
+                    S::Assign(
+                        n.clone(),
+                        E::Binary(
+                            Box::new(E::Name(n)),
+                            Op::Add,
+                            Box::new(expression(&a.value)?),
+                        ),
+                    )
+                }
                 Stmt::Pass(_) => S::Pass,
                 Stmt::Expr(e) => S::Eval(expression(&e.value)?),
                 Stmt::Assign(a) if a.targets.len() == 1 => {

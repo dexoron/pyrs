@@ -42,3 +42,33 @@ fn runtime_error() {
 fn no_fallback() {
     check(&["-c", "import sys"], 1, "", "NotImplementedError:")
 }
+#[test]
+fn integer_paths() {
+    check(
+        &[
+            "-c",
+            "def f(n):\n n+=1\n return n,n//-3,n%-3,n&1,n>>1\nprint(f(9223372036854775807))",
+        ],
+        0,
+        "(9223372036854775808, -3074457345618258603, -1, 0, 4611686018427387904)\n",
+        "",
+    );
+}
+#[test]
+fn conditional_and_locals() {
+    check(
+        &[
+            "-c",
+            "def f(x):\n y=x if x else 1\n if y%2==0: y+=1\n return y\nprint(f(0),f(2),f(3))",
+        ],
+        0,
+        "1 3 3\n",
+        "",
+    );
+    check(
+        &["-c", "x=5\ndef f():\n print(x)\n x=2\nf()"],
+        1,
+        "",
+        "UnboundLocalError:",
+    );
+}

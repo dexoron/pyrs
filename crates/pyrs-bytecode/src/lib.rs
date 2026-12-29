@@ -3,6 +3,10 @@ pub use pyrs_ast::Op;
 #[derive(Debug)]
 pub enum Instruction {
     Int(String),
+    Small(i64),
+    Tuple(usize),
+    Local(usize),
+    SetLocal(usize),
     Str(String),
     Bool(bool),
     None,
@@ -12,7 +16,7 @@ pub enum Instruction {
     Pop,
     Call(usize),
     Return,
-    Function(Vec<String>, Code),
+    Function(usize, usize, Code),
     Jump(usize),
     JumpFalse(usize),
     Iter,

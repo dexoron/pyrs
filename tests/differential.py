@@ -9,6 +9,17 @@ target = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["
 if sys.implementation.name != "cpython" or sys.version.split()[0] != target:
     sys.exit(f"Requires CPython {target}")
 cases = [
+    "print(-7//3, 7//-3, -7%3, 7%-3, -8%-4, -5>>1, -3 & 7)",
+    "print(2**100//-7, 2**100%-7, -2**100>>150, 2**100 & 7)",
+    "print(9223372036854775807+1, 9223372036854775807*3, (-2**63)//-1)",
+    "print(1//0)", "print(7%0)", "print(1>>-1)",
+    "print((1,), (), (True, None, (2, 3)), len((1,2)))",
+    "print(1 if 2 else missing, missing if 0 else 4)",
+    "def f(n): n+=1; return n, n//-3, n%-3\nprint(f(9223372036854775807))",
+    "def f(n): return (n+1)*3, (n%2)==0, n>>1\nprint(f(-3), f(2**100))",
+    "def f(x): return x//0\nf(3)",
+    "def f(n):\n if n: x=1\n return x\nf(0)",
+
     "", "# comment", "print()", "print(2**100, 0xFF, 1_000)",
     "print('Привет, мир!', 'Python'*3, len('🐍ю'))",
     "a = 3; print(-a**2, 2**3**2, (2+3)*4)",

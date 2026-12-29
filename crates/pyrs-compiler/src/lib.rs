@@ -3,7 +3,28 @@ use pyrs_ast::{Expr, Stmt};
 use pyrs_bytecode::{Code, Instruction as I};
 fn emit(e: &Expr, out: &mut Code) {
     let op = match e {
-        Expr::Int(i) => I::Int(i.clone()),
+        Expr::Int(i) => i
+            .parse()
+            .map(I::Small)
+            .unwrap_or_else(|_| I::Int(i.clone())),
+        Expr::Tuple(elts) => {
+            for e in elts {
+                emit(e, out)
+            }
+            I::Tuple(elts.len())
+        }
+        Expr::Conditional(test, yes, no) => {
+            emit(test, out);
+            let branch = out.len();
+            out.push(I::JumpFalse(0));
+            emit(yes, out);
+            let end = out.len();
+            out.push(I::Jump(0));
+            out[branch] = I::JumpFalse(out.len());
+            emit(no, out);
+            out[end] = I::Jump(out.len());
+            return;
+        }
         Expr::Str(s) => I::Str(s.clone()),
         Expr::Bool(b) => I::Bool(*b),
         Expr::None => I::None,
@@ -40,7 +61,35 @@ fn block(body: &[Stmt], out: &mut Code) {
                 out.push(I::Return)
             }
             Stmt::Def(n, args, body) => {
-                out.push(I::Function(args.clone(), compile(body)));
+                let mut code = compile(body);
+                // Python binds a name throughout the function, even before its first assignment.
+                let mut names: std::collections::HashMap<_, _> = args
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .map(|(i, name)| (name, i))
+                    .collect();
+                for ins in &code {
+                    if let I::Store(name) = ins {
+                        let slot = names.len();
+                        names.entry(name.clone()).or_insert(slot);
+                    }
+                }
+                for ins in &mut code {
+                    match ins {
+                        I::Load(name) | I::Store(name) => {
+                            if let Some(&slot) = names.get(name) {
+                                *ins = if matches!(ins, I::Load(_)) {
+                                    I::Local(slot)
+                                } else {
+                                    I::SetLocal(slot)
+                                };
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                out.push(I::Function(args.len(), names.len(), code));
                 out.push(I::Store(n.clone()))
             }
             Stmt::If(test, yes, no) => {
