@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+mod adaptive;
 use num_bigint::BigInt;
 use pyrs_bytecode::{Code, Instruction as I, Op};
 use std::{collections::HashMap, io::Write};
@@ -61,9 +62,26 @@ impl Value<'_> {
         })
     }
 }
-// None requests the general integer path, including overflow and arithmetic errors.
+#[derive(Clone, Copy)]
+enum Scalar {
+    Int(i64),
+    Bool(bool),
+}
+impl Scalar {
+    fn value(self) -> V<'static> {
+        match self {
+            Self::Int(n) => V::Small(n),
+            Self::Bool(b) => V::Bool(b),
+        }
+    }
+}
 #[inline]
 fn small_binary(a: i64, op: Op, b: i64) -> Option<V<'static>> {
+    scalar_binary(a, op, b).map(Scalar::value)
+}
+// None requests the general integer path, including overflow and arithmetic errors.
+#[inline]
+fn scalar_binary(a: i64, op: Op, b: i64) -> Option<Scalar> {
     let n = match op {
         Op::Add => a.checked_add(b),
         Op::Sub => a.checked_sub(b),
@@ -79,15 +97,15 @@ fn small_binary(a: i64, op: Op, b: i64) -> Option<V<'static>> {
                 a / b - i64::from(adjust)
             })
         }
-        Op::Lt => return Some(V::Bool(a < b)),
-        Op::Le => return Some(V::Bool(a <= b)),
-        Op::Gt => return Some(V::Bool(a > b)),
-        Op::Ge => return Some(V::Bool(a >= b)),
-        Op::Eq => return Some(V::Bool(a == b)),
-        Op::Ne => return Some(V::Bool(a != b)),
+        Op::Lt => return Some(Scalar::Bool(a < b)),
+        Op::Le => return Some(Scalar::Bool(a <= b)),
+        Op::Gt => return Some(Scalar::Bool(a > b)),
+        Op::Ge => return Some(Scalar::Bool(a >= b)),
+        Op::Eq => return Some(Scalar::Bool(a == b)),
+        Op::Ne => return Some(Scalar::Bool(a != b)),
         _ => None,
     };
-    n.map(V::Small)
+    n.map(Scalar::Int)
 }
 fn binary<'a>(a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> {
     match (a, b) {
@@ -186,6 +204,7 @@ fn builtin<'a>(name: &str, args: &[V<'a>], output: &mut impl Write) -> Result<V<
 }
 struct Frame<'a> {
     code: &'a Code,
+    adaptive: adaptive::Adaptive,
     pc: usize,
     stack: Vec<V<'a>>,
     locals: Vec<Option<V<'a>>>,
@@ -194,6 +213,7 @@ impl<'a> Frame<'a> {
     fn new(code: &'a Code) -> Self {
         Self {
             code,
+            adaptive: Default::default(),
             pc: 0,
             stack: vec![],
             locals: vec![],
@@ -205,9 +225,26 @@ impl<'a> Frame<'a> {
             .ok_or_else(|| "SystemError: stack underflow".into())
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Engine {
+    Vm,
+    #[default]
+    Adaptive,
+}
+#[derive(Default, Debug)]
+pub struct Stats {
+    pub blocks_executed: u64,
+    pub guard_failures: u64,
+    pub frames_reused: u64,
+}
 pub fn execute(code: &Code, output: &mut impl Write) -> Result<()> {
+    execute_with_engine(code, output, Engine::default()).map(|_| ())
+}
+pub fn execute_with_engine(code: &Code, output: &mut impl Write, engine: Engine) -> Result<Stats> {
+    let mut stats = Stats::default();
     let mut globals: HashMap<&str, V> = HashMap::new();
     let mut callers = Vec::new();
+    let mut spare: Vec<Frame> = Vec::new();
     let mut frame = Frame::new(code);
     loop {
         let ins = frame
@@ -312,7 +349,14 @@ pub fn execute(code: &Code, output: &mut impl Write) -> Result<()> {
                 binary(frame.pop()?, *op, b)?
             }
             I::Jump(pc) => {
-                frame.pc = *pc;
+                frame.pc =
+                    if engine == Engine::Adaptive && *pc < frame.pc && !frame.locals.is_empty() {
+                        frame
+                            .adaptive
+                            .backedge(frame.code, *pc, &mut frame.locals, &mut stats)
+                    } else {
+                        *pc
+                    };
                 continue;
             }
             I::JumpFalse(pc) => {
@@ -347,19 +391,33 @@ pub fn execute(code: &Code, output: &mut impl Write) -> Result<()> {
                     .len()
                     .checked_sub(*argc)
                     .ok_or("SystemError: missing arguments")?;
-                let args = frame.stack.split_off(start);
-                match frame.pop()? {
-                    V::Builtin(name) => builtin(name, &args, output)?,
+                let callee = start
+                    .checked_sub(1)
+                    .ok_or("SystemError: missing callable")?;
+                match frame.stack[callee] {
+                    V::Builtin(name) => {
+                        let result = builtin(name, &frame.stack[start..], output)?;
+                        frame.stack.truncate(callee);
+                        result
+                    }
                     V::Function(arity, slots, body) => {
                         if callers.len() >= 990 {
                             return Err("RecursionError: maximum recursion depth exceeded".into());
                         }
-                        if args.len() != arity {
+                        if *argc != arity {
                             return Err("TypeError: wrong argument count".into());
                         }
-                        let mut next = Frame::new(body);
-                        next.locals = Vec::with_capacity(slots);
-                        next.locals.extend(args.into_iter().map(Some));
+                        let mut next = if let Some(reused) = spare.pop() {
+                            stats.frames_reused += 1;
+                            reused
+                        } else {
+                            Frame::new(body)
+                        };
+                        next.code = body;
+                        next.pc = 0;
+                        next.locals.reserve(slots);
+                        next.locals.extend(frame.stack.drain(start..).map(Some));
+                        frame.stack.pop();
                         next.locals.resize(slots, None);
                         callers.push(frame);
                         frame = next;
@@ -371,8 +429,16 @@ pub fn execute(code: &Code, output: &mut impl Write) -> Result<()> {
             I::Return => {
                 let result = frame.pop()?;
                 let Some(parent) = callers.pop() else {
-                    return Ok(());
+                    return Ok(stats);
                 };
+                // Keep only empty buffers. A return inside a for loop can
+                // leave live iterators on the stack.
+                if spare.len() < 64 && frame.stack.capacity() + frame.locals.capacity() <= 1024 {
+                    frame.stack.clear();
+                    frame.locals.clear();
+                    frame.adaptive = Default::default();
+                    spare.push(frame);
+                }
                 frame = parent;
                 result
             }

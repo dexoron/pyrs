@@ -8,6 +8,8 @@ Experimental work toward Preview 1. The [CPython target](upstream.toml) identifi
 
 [Collatz comparison across eight Python configurations](docs/collatz.md) (Russian). The VM supports integer //, %, &, >>, simple name +=, conditional expressions and basic tuples. String elements in printed tuples are pending.
 
+The default adaptive VM specializes short integer expressions in hot function loops. Use `--engine=vm` for baseline dispatch and `--stats` to print counters to stderr. [Benchmarks and optional PGO build](docs/adaptive.md) (Russian).
+
 ## Build and run
 
 Use stable Rust with edition 2024 support on Linux.
@@ -15,7 +17,7 @@ Use stable Rust with edition 2024 support on Linux.
 ```sh
 cargo build --locked
 cargo run -- --version --verbose
-cargo run -- examples/fib.py
+cargo run -- --engine=adaptive --stats examples/fib.py
 cargo run -- -c 'print(2**100, "Python" * 3)'
 ```
 
@@ -45,8 +47,9 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 python3.14 tests/differential.py target/debug/pyrs
+python3.14 tests/loop_oracle.py target/debug/pyrs
 ```
 
-The last command requires CPython 3.14.11 and compares stdout, exit status and error class. Substitute the actual binary path for custom Cargo targets. The local benchmarks cover only the workloads listed in the report.
+Both Python checks require CPython 3.14.11. The differential suite checks stdout, exit status and error class. The loop suite checks generated programs. Substitute the actual binary path for custom Cargo targets. The local benchmarks cover only the workloads listed in the report.
 
 [Licensing](LICENSING.md) · [Dependencies](THIRD-PARTY-NOTICES.md)

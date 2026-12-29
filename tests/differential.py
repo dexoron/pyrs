@@ -35,6 +35,19 @@ cases = [
     "def f(x): return x\nf()", "def f(): return f()\nf()",
     "for x in range(3):\n for y in range(x): print(x,y)",
 ]
+# Cross the backedge threshold and exercise both successful and failing guards.
+for expr in ("x + (n - 1)", "(x + n) * 2", "x * 3 + n >> 1", "x // -3",
+             "x % -7", "x >> 3", "x & n", "n if x else 1", "x * 2 + 1 if n & 1 else x >> 1"):
+    cases.append(f"def f(x,n):\n while n:\n  x={expr}\n  n=n-1\n return x\nprint(f(2,70),f(2**90,32))")
+cases.extend([
+    "def f(n):\n while n:\n  n=n-1\n  x=1//n\nf(45)",
+    "def f(n):\n x=2\n while n:\n  if n==3: x='a'\n  x=x*2\n  n=n-1\n return x\nprint(f(40))",
+    "def f(n):\n while n:\n  n=n-1\n  if n==1: return x\n  if n<0: x=1\nf(50)",
+    "def f(a,b): return a-b\ndef g(): return 42\nprint(f(5,2),g(),f(g(),f(3,1)))",
+    "def f(n):\n while n:\n  n=n-1\n return n\ndef g(x): return x+1\nprint(f(40),g(2),f(30))",
+    "def f(x):\n if x: a=123\n return a\nprint(f(1)); f(0)",
+])
+
 def run(binary, args):
     p = subprocess.run([binary, *args], capture_output=True, timeout=5)
     error = p.stderr.decode().strip().splitlines()
@@ -43,9 +56,10 @@ def run(binary, args):
 failures = 0
 for args in [["examples/fib.py"], *[["-c", src] for src in cases]]:
     expected = run(sys.executable, args)
-    actual = run(sys.argv[1], args)
-    if actual != expected:
-        print(args, expected, actual)
-        failures += 1
-print(f"{len(cases)+1} cases, {failures} failures")
+    for engine in ("vm", "adaptive"):
+        actual = run(sys.argv[1], [f"--engine={engine}", *args])
+        if actual != expected:
+            print(engine, args, expected, actual)
+            failures += 1
+print(f"{len(cases)+1} cases x 2 engines, {failures} failures")
 sys.exit(bool(failures))

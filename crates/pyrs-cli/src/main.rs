@@ -5,14 +5,29 @@ use std::{
     process::ExitCode,
 };
 fn main() -> ExitCode {
-    let mut args = env::args().skip(1);
+    let mut args = env::args().skip(1).peekable();
+    let mut engine = pyrs_vm::Engine::default();
+    let mut show_stats = false;
+    loop {
+        match args.peek().map(String::as_str) {
+            Some("--engine=vm") => engine = pyrs_vm::Engine::Vm,
+            Some("--engine=adaptive") => engine = pyrs_vm::Engine::Adaptive,
+            Some("--stats") => show_stats = true,
+            Some(arg) if arg.starts_with("--engine=") => {
+                eprintln!("pyrs: unsupported engine {arg}");
+                return ExitCode::from(2);
+            }
+            _ => break,
+        }
+        args.next();
+    }
     let source = match args.next().as_deref() {
         Some("--version" | "-V") => {
             let version = env!("CARGO_PKG_VERSION");
             println!("py.rs {version}");
             if args.next().as_deref() == Some("--verbose") {
                 println!(
-                    "CPython compatibility target: {}\nImplementation: pyrs\nExecution engine: bytecode\nArchitecture: {}\nPlatform: {}",
+                    "CPython compatibility target: {}\nImplementation: pyrs\nExecution engine: {engine:?}\nArchitecture: {}\nPlatform: {}",
                     version.split('-').next().unwrap_or(version),
                     env::consts::ARCH,
                     env::consts::OS
@@ -36,10 +51,22 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match pyrs_parser::parse(&source)
-        .and_then(|ast| pyrs_vm::execute(&pyrs_compiler::compile(&ast), &mut io::stdout().lock()))
-    {
-        Ok(()) => ExitCode::SUCCESS,
+    match pyrs_parser::parse(&source).and_then(|ast| {
+        pyrs_vm::execute_with_engine(
+            &pyrs_compiler::compile(&ast),
+            &mut io::stdout().lock(),
+            engine,
+        )
+    }) {
+        Ok(stats) => {
+            if show_stats {
+                eprintln!(
+                    "engine={engine:?} blocks={} guard_failures={} frames_reused={}",
+                    stats.blocks_executed, stats.guard_failures, stats.frames_reused
+                );
+            }
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             eprintln!("{e}");
             ExitCode::FAILURE

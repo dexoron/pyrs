@@ -72,3 +72,95 @@ fn conditional_and_locals() {
         "UnboundLocalError:",
     );
 }
+
+#[test]
+fn hot_loop_guards_and_order() {
+    check(
+        &[
+            "-c",
+            r#"
+def run(x):
+    n = 40
+    while n:
+        x = x + (n - 1)
+        n = n - 1
+    return x
+print(run(0), run(9223372036854775500))
+"#,
+        ],
+        0,
+        "780 9223372036854776280\n",
+        "",
+    );
+}
+
+#[test]
+fn frames_do_not_leak_iterators_or_locals() {
+    check(
+        &[
+            "-c",
+            r#"
+def take(n):
+    for i in range(n):
+        temp = i
+        return temp
+    return temp
+print(take(2))
+take(0)
+"#,
+        ],
+        1,
+        "0\n",
+        "UnboundLocalError:",
+    );
+}
+
+#[test]
+fn hot_loop_error_returns_to_original_instruction() {
+    check(
+        &[
+            "-c",
+            r#"
+def run(n):
+    while n:
+        n = n - 1
+        x = 25 // n
+run(50)
+"#,
+        ],
+        1,
+        "",
+        "ZeroDivisionError:",
+    );
+}
+
+#[test]
+fn engine_stats_show_specialization_and_fallback() {
+    let source = "def f(n):\n x=9223372036854775780\n while n:\n  x+=1\n  n=n-1\n return x\nprint(f(50),f(1))";
+    for (flag, adaptive) in [("--engine=vm", false), ("--engine=adaptive", true)] {
+        let run = Command::new(env!("CARGO_BIN_EXE_pyrs"))
+            .args([flag, "--stats", "-c", source])
+            .output()
+            .unwrap();
+        assert!(run.status.success());
+        assert_eq!(run.stdout, b"9223372036854775830 9223372036854775781\n");
+        let stats = String::from_utf8(run.stderr).unwrap();
+        let count = |key: &str| {
+            stats
+                .split_whitespace()
+                .find_map(|p| p.strip_prefix(key))
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        assert_eq!(count("blocks=") > 0, adaptive);
+        assert_eq!(count("guard_failures=") > 0, adaptive);
+        assert_eq!(count("frames_reused="), 1);
+    }
+    check(
+        &["--engine=unknown", "-c", "print(1)"],
+        2,
+        "",
+        "pyrs: unsupported engine",
+    );
+}

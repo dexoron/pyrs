@@ -15,3 +15,4 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo build --locked
       - run: python tests/differential.py target/debug/pyrs
+      - run: python tests/loop_oracle.py target/debug/pyrs
