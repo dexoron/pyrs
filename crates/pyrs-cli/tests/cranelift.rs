@@ -68,3 +68,37 @@ fn mixed_types_do_not_reuse_stale_native_values() {
     assert_eq!(stats.jit_entries, 1);
     assert!(stats.jit_bailouts > 0);
 }
+
+#[test]
+fn separate_functions_with_the_same_backedge_do_not_share_code() {
+    let stats = run(
+        "def a(n):\n s=0\n while n:\n  s+=n\n  n=n-1\n return s\ndef b(n):\n s=0\n while n:\n  s=s-n\n  n=n-1\n return s\nprint(a(40),b(40),a(40))",
+        "820 -820 820\n",
+    );
+    assert_eq!(stats.jit_compiled, 2);
+    assert_eq!(stats.jit_entries, 3);
+}
+
+#[test]
+fn uninitialized_slots_are_not_filled_by_the_jit() {
+    let stats = run(
+        "def f(n):\n while n:\n  if n==1: x=9\n  n=n-1\n return x\nprint(f(20))",
+        "9\n",
+    );
+    assert_eq!(stats.jit_compiled, 1);
+    assert!(stats.jit_bailouts > 0);
+}
+
+#[test]
+fn division_error_is_raised_by_the_interpreter() {
+    let code = pyrs_compiler::compile(
+        &pyrs_parser::parse("def f(n):\n x=0\n while n:\n  n=n-1\n  x=100//n\nprint(f(40))")
+            .unwrap(),
+    );
+    let mut out = vec![];
+    let error = Program::new(&code, Engine::Cranelift)
+        .run(&mut out)
+        .unwrap_err();
+    assert!(error.starts_with("ZeroDivisionError:"));
+    assert!(out.is_empty());
+}

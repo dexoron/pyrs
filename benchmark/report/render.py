@@ -447,6 +447,19 @@ def overall_ranking_chart(rows, meta, path, title):
         gmean = math.exp(sum(math.log(r) for r in ratios) / len(ratios))
         entries.append((row, phase, gmean, len(ratios)))
     if not entries:
+        # A JIT-only selection may have completed entirely in the VM.
+        # Always replace the previous chart when regenerating an archive.
+        fig = plt.figure(figsize=(10, 2.5), facecolor="#0b1321")
+        fig.text(0.04, 0.68, title, fontsize=18, color="#f1f5fb")
+        fig.text(
+            0.04,
+            0.32,
+            "No eligible measurements. See report.md for skips and VM fallback.",
+            fontsize=11,
+            color="#a9bed6",
+        )
+        fig.savefig(path, dpi=155, facecolor=fig.get_facecolor())
+        plt.close(fig)
         return
     entries.sort(key=lambda item: item[2], reverse=True)
 
