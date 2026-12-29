@@ -1,5 +1,7 @@
 # py.rs
 
+See the [combined GNU, musl and linker benchmarks](docs/linkers.md) (Russian).
+
 Python, reimplemented in Rust. [Русский](README_ru.md)
 
 Experimental work toward Preview 1. The [CPython target](upstream.toml) identifies the test oracle. Only a small subset runs today.

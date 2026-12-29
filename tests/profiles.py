@@ -9,13 +9,10 @@ import sys
 import tempfile
 from time import perf_counter
 
+from workloads import workloads
+
 target, oracle = sys.argv[1:]
 profiles = ["debug", "fast", "release", "max", "max-native"]
-workloads = {
-    "fib": ("def fib(n):\n if n < 2: return n\n return fib(n-1)+fib(n-2)\nprint(fib(24))", b"46368\n"),
-    "sum": ("s=0\nfor i in range(200000): s=s+i\nprint(s)", b"19999900000\n"),
-    "parse": ("x=1+2*3\n" * 10000 + "print(x)", b"7\n"),
-}
 os.environ["RUSTC_WRAPPER"] = ""
 for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
     os.environ.pop(key, None)

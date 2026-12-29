@@ -1,5 +1,7 @@
 # py.rs
 
+См. [общую таблицу GNU, musl и линкеров](docs/linkers.md).
+
 Независимая реализация Python на Rust. [English](README.md)
 
 Идёт разработка Preview 1. [Версия CPython](upstream.toml) задаёт эталон для тестов. Пока работает небольшая часть языка.
