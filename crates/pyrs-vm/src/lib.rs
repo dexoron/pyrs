@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 mod adaptive;
+mod compare;
 mod fault;
+mod function;
+mod heap;
 use fault::{Exception, Fault, Kind};
 mod modules;
 mod numeric;
@@ -12,7 +15,11 @@ mod jit;
 use num_bigint::BigInt;
 use pyrs_bytecode::{Code, Instruction as I, Op};
 use pyrs_object::{Dict, Scalar as Item, Set};
-use std::{collections::HashMap, io::Write};
+use std::{
+    collections::{HashMap, HashSet},
+    io::Write,
+};
+type Heap<'a> = pyrs_object::Heap<V<'a>>;
 type Result<T> = std::result::Result<T, Fault>;
 #[derive(Clone)]
 enum Value<'a> {
@@ -24,19 +31,19 @@ enum Value<'a> {
     Matches(std::rc::Rc<std::cell::RefCell<modules::Matches>>),
     Match(String),
     Slice(Box<[Value<'a>; 3]>),
-    List(List),
+    List(List<Value<'a>>),
     Integers(Array<i64>),
     Floats(Array<f64>),
     Iter(std::rc::Rc<std::cell::RefCell<sequence::Iter<'a>>>),
-    DictView(Dict, sequence::View),
+    DictView(Dict<Value<'a>>, sequence::View),
     Set(Set),
     Char(char),
     Tuple(std::rc::Rc<[Value<'a>]>),
     Str(String),
-    Dict(Dict),
+    Dict(Dict<Value<'a>>),
     Bool(bool),
     None,
-    Function(usize, usize, &'a Code),
+    Function(std::rc::Rc<function::Callable<'a>>),
     Builtin(&'static str),
     ExceptionType(Kind),
     Exception(Exception),
@@ -101,9 +108,14 @@ impl Value<'_> {
             _ => true,
         }
     }
-    fn repr(&self) -> Result<String> {
+    fn repr(&self, active: &mut HashSet<usize>, depth: usize) -> Result<String> {
+        if depth > 256 {
+            return Err(
+                Kind::RecursionError.error("maximum recursion depth exceeded while getting repr")
+            );
+        }
         match self {
-            V::Char(c) => V::Str(c.to_string()).repr(),
+            V::Char(c) => V::Str(c.to_string()).repr(active, depth),
             V::Str(s) => {
                 let quote = if s.contains('\'') && !s.contains('"') {
                     '"'
@@ -131,10 +143,13 @@ impl Value<'_> {
                 out.push(quote);
                 Ok(out)
             }
-            _ => self.display(),
+            _ => self.format_value(active, depth),
         }
     }
     fn display(&self) -> Result<String> {
+        self.format_value(&mut HashSet::new(), 0)
+    }
+    fn format_value(&self, active: &mut HashSet<usize>, depth: usize) -> Result<String> {
         Ok(match self {
             V::Small(n) => n.to_string(),
             V::Char(c) => c.to_string(),
@@ -150,15 +165,21 @@ impl Value<'_> {
                 }
                 text.to_lowercase()
             }
-            V::List(l) => format!(
-                "[{}]",
-                l.snapshot()
-                    .into_iter()
-                    .map(|item| V::from_item(item).repr())
-                    .collect::<Result<Vec<_>>>()?
-                    .join(", ")
-            ),
+            V::List(l) => {
+                if !active.insert(l.identity()) {
+                    return Ok("[...]".into());
+                }
+                let mut parts = Vec::with_capacity(l.len());
+                for item in l.snapshot() {
+                    parts.push(item.repr(active, depth + 1)?);
+                }
+                active.remove(&l.identity());
+                format!("[{}]", parts.join(", "))
+            }
             V::Dict(d) => {
+                if !active.insert(d.identity()) {
+                    return Ok("{...}".into());
+                }
                 let mut parts = Vec::with_capacity(d.len());
                 for i in 0..d.len() {
                     let (key, value) = d
@@ -166,10 +187,11 @@ impl Value<'_> {
                         .ok_or(Fault::System("missing dictionary entry"))?;
                     parts.push(format!(
                         "{}: {}",
-                        V::from_item(key).repr()?,
-                        V::from_item(value).repr()?
+                        V::from_item(key).repr(active, depth + 1)?,
+                        value.repr(active, depth + 1)?
                     ));
                 }
+                active.remove(&d.identity());
                 format!("{{{}}}", parts.join(", "))
             }
             V::Set(s) if s.is_empty() => "set()".into(),
@@ -177,15 +199,20 @@ impl Value<'_> {
                 let mut parts = Vec::with_capacity(s.len());
                 for i in 0..s.len() {
                     let item = s.get(i).ok_or(Fault::System("missing set entry"))?;
-                    parts.push(V::from_item(item).repr()?);
+                    parts.push(V::from_item(item).repr(active, depth + 1)?);
                 }
                 format!("{{{}}}", parts.join(", "))
             }
             V::Tuple(v) => {
+                let id = v.as_ptr() as usize;
+                if !active.insert(id) {
+                    return Ok("(...)".into());
+                }
                 let mut parts = vec![];
                 for item in v.iter() {
-                    parts.push(item.repr()?);
+                    parts.push(item.repr(active, depth + 1)?);
                 }
+                active.remove(&id);
                 format!(
                     "({}{})",
                     parts.join(", "),
@@ -251,7 +278,7 @@ fn scalar_binary(a: i64, op: Op, b: i64) -> Option<Scalar> {
     };
     n.map(Scalar::Int)
 }
-fn binary<'a>(a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> {
+fn binary<'a>(heap: &mut Heap<'a>, a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> {
     if matches!(op, Op::Is | Op::IsNot) {
         let equal = match (&a, &b) {
             (V::List(l), V::List(r)) => l.identical(r),
@@ -265,6 +292,7 @@ fn binary<'a>(a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> {
             (V::None, _) | (_, V::None) => false,
             (V::Bool(l), V::Bool(r)) => l == r,
             (V::Tuple(l), V::Tuple(r)) => std::rc::Rc::ptr_eq(l, r),
+            (V::Function(l), V::Function(r)) => std::rc::Rc::ptr_eq(l, r),
             _ => return Err(Fault::Unsupported("identity comparison".into())),
         };
         return Ok(V::Bool(equal != matches!(op, Op::IsNot)));
@@ -286,7 +314,7 @@ fn binary<'a>(a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> {
             V::Tuple(t) => {
                 let mut found = false;
                 for item in t.iter() {
-                    if matches!(binary(a.clone(), Op::Eq, item.clone())?, V::Bool(true)) {
+                    if compare::equal(heap, &a, item)? {
                         found = true;
                         break;
                     }
@@ -296,10 +324,7 @@ fn binary<'a>(a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> {
             V::List(l) => {
                 let mut found = false;
                 for item in l.snapshot() {
-                    if matches!(
-                        binary(a.clone(), Op::Eq, V::from_item(item))?,
-                        V::Bool(true)
-                    ) {
+                    if compare::equal(heap, &a, &item)? {
                         found = true;
                         break;
                     }
@@ -309,6 +334,12 @@ fn binary<'a>(a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> {
             _ => return Err(Fault::Unsupported("membership".into())),
         };
         return Ok(V::Bool(found != matches!(op, Op::NotIn)));
+    }
+    if matches!(op, Op::Eq | Op::Ne)
+        && (matches!(a, V::List(_) | V::Tuple(_) | V::Dict(_) | V::Set(_))
+            || matches!(b, V::List(_) | V::Tuple(_) | V::Dict(_) | V::Set(_)))
+    {
+        return Ok(V::Bool(compare::equal(heap, &a, &b)? == (op == Op::Eq)));
     }
     if matches!(op, Op::Eq | Op::Ne) && (matches!(a, V::None) || matches!(b, V::None)) {
         return Ok(V::Bool(
@@ -330,10 +361,10 @@ fn binary<'a>(a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> {
         return numeric::float_op(numeric::number(&a)?, op, numeric::number(&b)?);
     }
     match (a, b) {
-        (V::Char(c), b) => binary(V::Str(c.to_string()), op, b),
-        (a, V::Char(c)) => binary(a, op, V::Str(c.to_string())),
-        (V::Bool(b), r) => binary(V::Small(i64::from(b)), op, r),
-        (l, V::Bool(b)) => binary(l, op, V::Small(i64::from(b))),
+        (V::Char(c), b) => binary(heap, V::Str(c.to_string()), op, b),
+        (a, V::Char(c)) => binary(heap, a, op, V::Str(c.to_string())),
+        (V::Bool(b), r) => binary(heap, V::Small(i64::from(b)), op, r),
+        (l, V::Bool(b)) => binary(heap, l, op, V::Small(i64::from(b))),
 
         (V::Small(a), V::Small(b)) if matches!(op, Op::Div) => {
             numeric::float_op(a as f64, op, b as f64)
@@ -351,7 +382,7 @@ fn binary<'a>(a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> {
                     items.extend_from_slice(&values)
                 }
             }
-            Ok(V::List(List::new(items)))
+            Ok(V::List(heap.list(items)))
         }
         (V::Str(a), V::Str(b)) if matches!(op, Op::Eq | Op::Ne) => {
             Ok(V::Bool((a == b) == matches!(op, Op::Eq)))
@@ -361,10 +392,10 @@ fn binary<'a>(a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> {
             if let Some(value) = small_binary(a, op, b) {
                 return Ok(value);
             }
-            binary(V::Int(a.into()), op, V::Int(b.into()))
+            binary(heap, V::Int(a.into()), op, V::Int(b.into()))
         }
-        (V::Small(a), b) => binary(V::Int(a.into()), op, b),
-        (a, V::Small(b)) => binary(a, op, V::Int(b.into())),
+        (V::Small(a), b) => binary(heap, V::Int(a.into()), op, b),
+        (a, V::Small(b)) => binary(heap, a, op, V::Int(b.into())),
         (V::Int(a), V::Int(b)) => Ok(match op {
             Op::Add => V::Int(a + b),
             Op::Sub => V::Int(a - b),
@@ -442,7 +473,12 @@ fn binary<'a>(a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> {
         _ => Err(Fault::Unsupported("operand types".into())),
     }
 }
-fn builtin<'a>(name: &str, args: &[V<'a>], output: &mut impl Write) -> Result<V<'a>> {
+fn builtin<'a>(
+    heap: &mut Heap<'a>,
+    name: &str,
+    args: &[V<'a>],
+    output: &mut impl Write,
+) -> Result<V<'a>> {
     match (name, args) {
         ("print", _) => {
             let parts = args.iter().map(V::display).collect::<Result<Vec<_>>>()?;
@@ -450,8 +486,8 @@ fn builtin<'a>(name: &str, args: &[V<'a>], output: &mut impl Write) -> Result<V<
                 .map_err(|e| Kind::OSError.error(format!("{e}")))?;
             Ok(V::None)
         }
-        ("list", []) => Ok(V::List(List::default())),
-        ("list", [arg]) => Ok(V::List(sequence::list(arg.clone())?)),
+        ("list", []) => Ok(V::List(heap.list(Vec::new()))),
+        ("list", [arg]) => Ok(V::List(heap.list(sequence::items(arg.clone())?))),
         ("iter", [arg]) => sequence::iterator(arg.clone()),
         ("next", [arg] | [arg, _]) => sequence::next(arg)?
             .or_else(|| args.get(1).cloned())
@@ -459,13 +495,13 @@ fn builtin<'a>(name: &str, args: &[V<'a>], output: &mut impl Write) -> Result<V<
         ("set", []) => Ok(V::Set(Set::default())),
         ("set", [arg]) => {
             let set = Set::default();
-            for item in sequence::list(arg.clone())?.snapshot() {
-                set.add(item)
+            for item in sequence::items(arg.clone())? {
+                set.add(item.key()?)
                     .map_err(|_| Fault::Unsupported("NaN key".into()))?;
             }
             Ok(V::Set(set))
         }
-        ("dict", []) => Ok(V::Dict(Dict::default())),
+        ("dict", []) => Ok(V::Dict(heap.dict())),
         ("int", [V::Small(n)]) => Ok(V::Small(*n)),
         ("int", [V::Float(x)]) if *x >= i64::MIN as f64 && *x < 9223372036854775808.0 => {
             Ok(V::Small(*x as i64))
@@ -616,6 +652,7 @@ impl<'a> Program<'a> {
 }
 
 struct Execution<'a> {
+    heap: Heap<'a>,
     stats: Stats,
     globals: HashMap<&'a str, V<'a>>,
     callers: Vec<Frame<'a>>,
@@ -625,6 +662,7 @@ struct Execution<'a> {
 
 fn dispatch(program: &mut Program<'_>, output: &mut impl Write) -> Result<Stats> {
     let mut state = Execution {
+        heap: Heap::default(),
         stats: Stats::default(),
         globals: HashMap::new(),
         callers: Vec::new(),
@@ -651,6 +689,7 @@ impl<'a> Execution<'a> {
     fn run(&mut self, program: &mut Program<'a>, output: &mut impl Write) -> Result<()> {
         let engine = program.engine;
         let Self {
+            heap,
             stats,
             globals,
             callers,
@@ -658,6 +697,13 @@ impl<'a> Execution<'a> {
             frame,
         } = self;
         loop {
+            if heap.needs_collection() {
+                heap::collect(
+                    heap,
+                    globals.values().cloned(),
+                    callers.iter().chain(std::iter::once(&*frame)),
+                );
+            }
             let ins = frame
                 .code
                 .get(frame.pc)
@@ -703,7 +749,7 @@ impl<'a> Execution<'a> {
                     let [.., object, index] = frame.stack.as_slice() else {
                         return Err(Fault::System("missing operands"));
                     };
-                    sequence::get(object.clone(), index.clone())?
+                    sequence::get(heap, object.clone(), index.clone())?
                 }
                 I::StoreAugmented | I::SetIndex => {
                     let (obj, idx, val) = if matches!(ins, I::StoreAugmented) {
@@ -722,7 +768,7 @@ impl<'a> Execution<'a> {
                     match (op, x) {
                         (Unary::Not, x) => V::Bool(!x.truth()),
                         (Unary::Neg, V::Float(x)) => V::Float(-x),
-                        (Unary::Neg, x) => binary(V::Small(0), Op::Sub, x)?,
+                        (Unary::Neg, x) => binary(heap, V::Small(0), Op::Sub, x)?,
                         (Unary::Pos, x @ (V::Float(_) | V::Int(_) | V::Small(_))) => x,
                         (Unary::Pos, V::Bool(x)) => V::Small(i64::from(x)),
                         (Unary::Invert, x @ (V::Small(_) | V::Int(_) | V::Bool(_))) => {
@@ -733,7 +779,7 @@ impl<'a> Execution<'a> {
                 }
                 I::CompareNext(op, target) => {
                     let right = frame.pop()?;
-                    let result = binary(frame.pop()?, *op, right.clone())?;
+                    let result = binary(heap, frame.pop()?, *op, right.clone())?;
                     if result.truth() {
                         right
                     } else {
@@ -747,22 +793,12 @@ impl<'a> Execution<'a> {
                         .len()
                         .checked_sub(*count)
                         .ok_or(Fault::System("missing items"))?;
-                    V::List(List::new(
-                        frame
-                            .stack
-                            .drain(start..)
-                            .map(|v| v.scalar())
-                            .collect::<Result<_>>()?,
-                    ))
+                    V::List(heap.list(frame.stack.split_off(start)))
                 }
                 I::Unpack(count) => {
                     let values = match frame.pop()? {
                         V::Tuple(t) => t.to_vec(),
-                        x => sequence::list(x)?
-                            .snapshot()
-                            .into_iter()
-                            .map(V::from_item)
-                            .collect(),
+                        x => sequence::items(x)?,
                     };
                     if values.len() != *count {
                         return Err(Kind::ValueError.error("incorrect number of values to unpack"));
@@ -784,14 +820,14 @@ impl<'a> Execution<'a> {
                     V::Set(set)
                 }
                 I::Dict(count) => {
-                    let d = Dict::default();
+                    let d = heap.dict();
                     let start = frame
                         .stack
                         .len()
                         .checked_sub(count.checked_mul(2).ok_or(Fault::System("invalid count"))?)
                         .ok_or(Fault::System("missing items"))?;
                     for pair in frame.stack[start..].as_chunks::<2>().0 {
-                        d.set(pair[0].key()?, pair[1].scalar()?)
+                        d.set(pair[0].key()?, pair[1].clone())
                             .map_err(|_| Fault::Unsupported("NaN key".into()))?;
                     }
                     frame.stack.truncate(start);
@@ -808,11 +844,11 @@ impl<'a> Execution<'a> {
                         .ok_or(Fault::System("missing receiver"))?;
                     let value = match (&frame.stack[obj], name.as_str(), &frame.stack[start..]) {
                         (V::Module(module), name, args) => {
-                            modules::Export::lookup(module, name)?.call(args)?
+                            modules::Export::lookup(module, name)?.call(heap, args)?
                         }
                         (V::Match(text), "group", [] | [V::Small(0)]) => V::Str(text.clone()),
                         (V::List(l), "append", [x]) => {
-                            l.append(x.scalar()?);
+                            l.append(x.clone());
                             V::None
                         }
                         (V::Set(s), "add", [x]) => {
@@ -828,7 +864,6 @@ impl<'a> Execution<'a> {
                         (V::Dict(d), "get", [key] | [key, _]) => d
                             .get(key.key()?)
                             .map_err(|_| Fault::Unsupported("NaN key".into()))?
-                            .map(V::from_item)
                             .unwrap_or_else(|| {
                                 frame.stack.get(start + 1).cloned().unwrap_or(V::None)
                             }),
@@ -851,7 +886,7 @@ impl<'a> Execution<'a> {
                 }
                 I::Index => {
                     let index = frame.pop()?;
-                    sequence::get(frame.pop()?, index)?
+                    sequence::get(heap, frame.pop()?, index)?
                 }
                 I::Tuple(count) => {
                     let start = frame
@@ -861,7 +896,17 @@ impl<'a> Execution<'a> {
                         .ok_or(Fault::System("missing tuple items"))?;
                     V::Tuple(frame.stack.split_off(start).into())
                 }
-                I::Function(argc, slots, body) => V::Function(*argc, *slots, body),
+                I::Function(code) => {
+                    let start = frame
+                        .stack
+                        .len()
+                        .checked_sub(code.defaults)
+                        .ok_or(Fault::System("missing function defaults"))?;
+                    V::Function(std::rc::Rc::new(function::Callable {
+                        code,
+                        defaults: frame.stack.split_off(start),
+                    }))
+                }
                 I::Local(slot) => {
                     let local = frame
                         .locals
@@ -965,7 +1010,7 @@ impl<'a> Execution<'a> {
                         continue;
                     }
                     let b = frame.pop()?;
-                    binary(frame.pop()?, *op, b)?
+                    binary(heap, frame.pop()?, *op, b)?
                 }
                 I::Jump(pc) => {
                     #[cfg(feature = "cranelift")]
@@ -1034,18 +1079,25 @@ impl<'a> Execution<'a> {
                         .push(V::Range(a.checked_add(s).unwrap_or(b), b, s));
                     V::Small(a)
                 }
-                I::Call(argc) => {
+                I::Call(argc) | I::CallKeywords(argc, _) => {
+                    let keywords = match ins {
+                        I::CallKeywords(_, names) => names.as_slice(),
+                        _ => &[],
+                    };
                     let start = frame
                         .stack
                         .len()
-                        .checked_sub(*argc)
+                        .checked_sub(*argc + keywords.len())
                         .ok_or(Fault::System("missing arguments"))?;
                     let callee = start
                         .checked_sub(1)
                         .ok_or(Fault::System("missing callable"))?;
+                    if !keywords.is_empty() && !matches!(frame.stack[callee], V::Function(_)) {
+                        return Err(Fault::Unsupported("keyword arguments for builtins".into()));
+                    }
                     match frame.stack[callee] {
                         V::Export(function) => {
-                            let result = function.call(&frame.stack[start..])?;
+                            let result = function.call(heap, &frame.stack[start..])?;
                             frame.stack.truncate(callee);
                             result
                         }
@@ -1063,19 +1115,17 @@ impl<'a> Execution<'a> {
                             V::Exception(Exception { kind, message })
                         }
                         V::Builtin(name) => {
-                            let result = builtin(name, &frame.stack[start..], output)?;
+                            let result = builtin(heap, name, &frame.stack[start..], output)?;
                             frame.stack.truncate(callee);
                             result
                         }
-                        V::Function(arity, slots, body) => {
+                        V::Function(ref function) => {
                             if callers.len() >= 990 {
                                 return Err(
                                     Kind::RecursionError.error("maximum recursion depth exceeded")
                                 );
                             }
-                            if *argc != arity {
-                                return Err(Kind::TypeError.error("wrong argument count"));
-                            }
+                            let body = &function.code.body;
                             let mut next = if let Some(reused) = spare.pop() {
                                 stats.frames_reused += 1;
                                 reused
@@ -1084,10 +1134,14 @@ impl<'a> Execution<'a> {
                             };
                             next.code = body;
                             next.pc = 0;
-                            next.locals.reserve(slots);
-                            next.locals.extend(frame.stack.drain(start..).map(Some));
+                            let function = function.clone();
+                            function.bind(
+                                frame.stack.drain(start..),
+                                *argc,
+                                keywords,
+                                &mut next.locals,
+                            )?;
                             frame.stack.pop();
-                            next.locals.resize(slots, None);
                             callers.push(std::mem::replace(frame, next));
                             continue;
                         }

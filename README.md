@@ -29,7 +29,7 @@ Run `benchmark/run.sh --quick --tests collatz fibonacci --only pyrs cp314`. The 
 
 The benchmark runner checks the selected workloads against CPython 3.14.11 before timing. Set `CP314` to the pinned interpreter if automatic discovery selects another version. The separate `tests/compatibility.py` suite reports the fraction of 30 fixed language probes matching CPython per engine. Unsupported programs count toward the total.
 
-The VM supports scalar lists, insertion-ordered dictionaries, basic sets, tuple unpacking, stepped slices of lists, strings and tuples, and scalar list slice assignment. It supports `iter`, `next`, dictionary views, mixed integer/float comparisons and float floor division and remainder. Built-in exports support direct calls and `from ... import ...` for math.sqrt, json.loads, re.finditer and the pyrs arrays. See the [roadmap](docs/plan-ru.md) and [design record](docs/adr/0006-semantics-ru.md) in Russian.
+Lists and insertion-ordered dictionaries support nested values, shared references and cycles. The VM collects unreachable cycles during execution. Slices copy references, and recursive output uses Python's ellipsis markers. Dictionary keys and set elements currently use scalar values. The VM supports `iter`, `next`, dictionary views, mixed integer/float comparisons and float floor division and remainder. Built-in exports support direct calls and `from ... import ...` for math.sqrt, json.loads, re.finditer and the pyrs arrays. JSON objects retain input key order. See the [roadmap](docs/plan-ru.md) and [design record](docs/adr/0007-objects-ru.md) in Russian.
 
 ## Build and run
 
@@ -74,8 +74,9 @@ See [measurements and reproduction steps](docs/build-profiles.md) (Russian).
 - Implemented for selected cases: integer addition, subtraction, multiplication, nonnegative powers and comparisons, Unicode strings, booleans, None, assignments, if/elif/else, while, for over range, positional functions, recursion, print and string len.
 - Experimental: stack VM, local scope and errors. Range uses signed 64-bit arguments. Power and string repetition have size limits. Diagnostics lack Python tracebacks.
 - Basic exceptions support `raise`, typed or bare `except`, `else` and unwinding across calls. Handler bindings, bare re-raise, `finally` and Python tracebacks are pending.
-- Unsupported: nested mutable containers, general imports, most of the standard library and interactive REPL. Set iteration currently follows insertion order.
-- Planned next: source locations, object traversal, exception state and module loading.
+- User functions accept positional and named arguments, defaults and `*args`. Defaults are evaluated once per definition. Closures, keyword-only parameters and argument unpacking are pending.
+- Unsupported: general imports, most of the standard library and interactive REPL. Set iteration currently follows insertion order.
+- Planned next: source locations, exception state and module loading.
 
 ## Architecture and contributing
 

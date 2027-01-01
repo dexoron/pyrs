@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::numeric;
-use super::{Fault, Item, Kind, Result, V};
-use pyrs_object::{Array, List};
+use super::{Fault, Heap, Kind, Result, V};
+use pyrs_object::Array;
 use std::{cell::RefCell, rc::Rc};
 
 pub(super) fn iterator(value: V<'_>) -> Result<V<'_>> {
@@ -28,7 +28,7 @@ pub(super) enum View {
 }
 
 pub(super) struct Iter<'a> {
-    source: V<'a>,
+    pub(super) source: V<'a>,
     position: usize,
     initial_len: usize,
     exhausted: bool,
@@ -74,7 +74,7 @@ impl<'a> Iter<'a> {
                 }
                 None
             }
-            V::List(l) => l.get(i).map(V::from_item),
+            V::List(l) => l.get(i),
             V::Tuple(t) => t.get(i).cloned(),
             V::Dict(d) | V::DictView(d, _) => {
                 if d.len() != self.initial_len {
@@ -84,10 +84,8 @@ impl<'a> Iter<'a> {
                 }
                 let pair = d.entry(i);
                 pair.map(|(key, value)| match self.source {
-                    V::DictView(_, View::Values) => V::from_item(value),
-                    V::DictView(_, View::Items) => {
-                        V::Tuple([V::from_item(key), V::from_item(value)].into())
-                    }
+                    V::DictView(_, View::Values) => value,
+                    V::DictView(_, View::Items) => V::Tuple([V::from_item(key), value].into()),
                     _ => V::from_item(key),
                 })
             }
@@ -187,7 +185,7 @@ fn index(value: V<'_>, len: usize) -> Result<usize> {
         .ok_or_else(|| Kind::IndexError.error("index out of range"))
 }
 
-pub(super) fn get<'a>(container: V<'a>, idx: V<'a>) -> Result<V<'a>> {
+pub(super) fn get<'a>(heap: &mut Heap<'a>, container: V<'a>, idx: V<'a>) -> Result<V<'a>> {
     match container {
         V::Integers(a) => Ok(V::Small(
             a.get(index(idx, a.len())?)
@@ -200,18 +198,16 @@ pub(super) fn get<'a>(container: V<'a>, idx: V<'a>) -> Result<V<'a>> {
         V::Dict(d) => d
             .get(idx.key()?)
             .map_err(|_| Fault::Unsupported("NaN key".into()))?
-            .map(V::from_item)
             .ok_or_else(|| Kind::KeyError.error("missing key")),
         V::List(l) if let V::Slice(bounds) = idx => {
             let slice = Slice::normalize(&bounds, l.len())?;
-            Ok(V::List(List::new(
-                slice.indices().filter_map(|i| l.get(i)).collect(),
-            )))
+            Ok(V::List(
+                heap.list(slice.indices().filter_map(|i| l.get(i)).collect()),
+            ))
         }
-        V::List(l) => Ok(V::from_item(
-            l.get(index(idx, l.len())?)
-                .ok_or_else(|| Kind::IndexError.error("list index"))?,
-        )),
+        V::List(l) => l
+            .get(index(idx, l.len())?)
+            .ok_or_else(|| Kind::IndexError.error("list index")),
         V::Tuple(t) if let V::Slice(bounds) = idx => {
             let slice = Slice::normalize(&bounds, t.len())?;
             if slice.start == 0 && slice.stop == t.len() as i128 && slice.step == 1 {
@@ -225,7 +221,7 @@ pub(super) fn get<'a>(container: V<'a>, idx: V<'a>) -> Result<V<'a>> {
             let slice = Slice::normalize(&bounds, chars.len())?;
             Ok(V::Str(slice.indices().map(|i| chars[i]).collect()))
         }
-        V::Char(c) => get(V::Str(c.to_string()), idx),
+        V::Char(c) => get(heap, V::Str(c.to_string()), idx),
         V::Str(s) => {
             let pos = index(idx, s.chars().count())?;
             Ok(V::Char(
@@ -238,7 +234,7 @@ pub(super) fn get<'a>(container: V<'a>, idx: V<'a>) -> Result<V<'a>> {
     }
 }
 
-pub(super) fn set(container: V<'_>, idx: V<'_>, value: V<'_>) -> Result<()> {
+pub(super) fn set<'a>(container: V<'a>, idx: V<'a>, value: V<'a>) -> Result<()> {
     match container {
         V::Integers(a) => {
             let pos = index(idx, a.len())?;
@@ -252,12 +248,12 @@ pub(super) fn set(container: V<'_>, idx: V<'_>, value: V<'_>) -> Result<()> {
             Ok(())
         }
         V::Dict(d) => d
-            .set(idx.key()?, value.scalar()?)
+            .set(idx.key()?, value)
             .map_err(|_| Fault::Unsupported("NaN key".into())),
         V::List(l) if let V::Slice(bounds) = idx => {
             let slice = Slice::normalize(&bounds, l.len())?;
             // Snapshot before mutation, including when the right side aliases l.
-            let items = list(value)?.snapshot();
+            let items = items(value)?;
             if slice.step == 1 {
                 let start = slice.start as usize;
                 let stop = slice.stop.max(slice.start) as usize;
@@ -277,7 +273,7 @@ pub(super) fn set(container: V<'_>, idx: V<'_>, value: V<'_>) -> Result<()> {
         }
         V::List(l) => {
             let pos = index(idx, l.len())?;
-            if !l.set(pos, value.scalar()?) {
+            if !l.set(pos, value) {
                 return Err(Kind::IndexError.error("list index"));
             }
             Ok(())
@@ -286,26 +282,24 @@ pub(super) fn set(container: V<'_>, idx: V<'_>, value: V<'_>) -> Result<()> {
     }
 }
 
-pub(super) fn list(value: V<'_>) -> Result<List> {
-    let items = match value {
-        V::List(l) => l.snapshot(),
-        V::Dict(_) | V::DictView(..) | V::Set(_) | V::Iter(_) | V::Range(..) => {
+pub(super) fn items(value: V<'_>) -> Result<Vec<V<'_>>> {
+    match value {
+        V::List(l) => Ok(l.snapshot()),
+        V::Tuple(t) => Ok(t.to_vec()),
+        V::Str(s) => Ok(s.chars().map(|c| V::Str(c.to_string())).collect()),
+        V::Char(c) => Ok(vec![V::Str(c.to_string())]),
+        _ => {
             let iter = iterator(value)?;
             let mut items = Vec::new();
             while let Some(item) = next(&iter)? {
                 if items.len() >= 2_000_000 {
                     return Err(Kind::MemoryError.error("list too large"));
                 }
-                items.push(item.scalar()?);
+                items.push(item);
             }
-            items
+            Ok(items)
         }
-        V::Char(c) => vec![Item::Str(c.to_string())],
-        V::Tuple(t) => t.iter().map(V::scalar).collect::<Result<_>>()?,
-        V::Str(s) => s.chars().map(|c| Item::Str(c.to_string())).collect(),
-        _ => return Err(Kind::TypeError.error("object is not iterable")),
-    };
-    Ok(List::new(items))
+    }
 }
 
 fn as_integer(value: &V<'_>) -> Result<i64> {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{Fault, Item, Kind, List, Result, V, numeric, sequence};
+use super::{Fault, Heap, Item, Kind, Result, V, numeric, sequence};
 use std::rc::Rc;
 
 #[derive(Clone, Copy)]
@@ -27,7 +27,7 @@ impl Export {
         })
     }
 
-    pub fn call<'a>(self, args: &[V<'a>]) -> Result<V<'a>> {
+    pub fn call<'a>(self, heap: &mut Heap<'a>, args: &[V<'a>]) -> Result<V<'a>> {
         match (self, args) {
             (Self::Sqrt, [value]) => {
                 let x = numeric::number(value)?;
@@ -36,7 +36,7 @@ impl Export {
                 }
                 Ok(V::Float(x.sqrt()))
             }
-            (Self::Loads, [V::Str(text)]) => loads(text),
+            (Self::Loads, [V::Str(text)]) => loads(heap, text),
             (Self::FindIter, [V::Str(pattern), V::Str(text)]) => Ok(V::Matches(Rc::new(
                 std::cell::RefCell::new(Matches::new(pattern, text)?),
             ))),
@@ -47,40 +47,46 @@ impl Export {
     }
 }
 
-fn loads<'a>(input: &str) -> Result<V<'a>> {
+fn loads<'a>(heap: &mut Heap<'a>, input: &str) -> Result<V<'a>> {
     let value: serde_json::Value =
         serde_json::from_str(input).map_err(|e| Kind::JSONDecodeError.error(format!("{e}")))?;
-    fn scalar(value: serde_json::Value) -> Result<Item> {
-        Ok(match value {
-            serde_json::Value::Null => Item::None,
-            serde_json::Value::Bool(b) => Item::Bool(b),
-            serde_json::Value::String(s) => Item::Str(s),
-            serde_json::Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    Item::Small(i)
-                } else if n.is_f64() {
-                    Item::Float(
-                        n.as_f64()
-                            .ok_or_else(|| Kind::OverflowError.error("JSON number"))?,
-                    )
-                } else {
-                    Item::Int(
-                        n.to_string()
-                            .parse()
-                            .map_err(|_| Kind::ValueError.error("JSON integer"))?,
-                    )
-                }
+    from_json(heap, value)
+}
+
+fn from_json<'a>(heap: &mut Heap<'a>, value: serde_json::Value) -> Result<V<'a>> {
+    use serde_json::Value;
+    Ok(match value {
+        Value::Null => V::None,
+        Value::Bool(b) => V::Bool(b),
+        Value::String(s) => V::Str(s),
+        Value::Number(n) if n.is_i64() => {
+            V::Small(n.as_i64().ok_or(Fault::System("JSON integer"))?)
+        }
+        Value::Number(n) if n.is_f64() => V::Float(
+            n.as_f64()
+                .ok_or_else(|| Kind::OverflowError.error("JSON number"))?,
+        ),
+        Value::Number(n) => V::Int(
+            n.to_string()
+                .parse()
+                .map_err(|_| Kind::ValueError.error("JSON integer"))?,
+        ),
+        Value::Array(items) => {
+            let values = items
+                .into_iter()
+                .map(|item| from_json(heap, item))
+                .collect::<Result<_>>()?;
+            V::List(heap.list(values))
+        }
+        Value::Object(entries) => {
+            let dict = heap.dict();
+            for (key, value) in entries {
+                dict.set(Item::Str(key), from_json(heap, value)?)
+                    .map_err(|_| Fault::System("JSON string key"))?;
             }
-            _ => return Err(Fault::Unsupported("nested JSON containers".into())),
-        })
-    }
-    if let serde_json::Value::Array(items) = value {
-        Ok(V::List(List::new(
-            items.into_iter().map(scalar).collect::<Result<_>>()?,
-        )))
-    } else {
-        Ok(V::from_item(scalar(value)?))
-    }
+            V::Dict(dict)
+        }
+    })
 }
 
 #[derive(Clone)]

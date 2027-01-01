@@ -7,4 +7,4 @@ Run cargo fmt --all --check, cargo clippy --workspace --all-targets -- -D warnin
 cargo test --workspace and the differential suite described in README.md.
 Record significant design changes in docs/adr. Keep upstream.toml pinned.
 Commit and push completed work to dexoron/pyrs without asking again.
-Keep this repository private. Publishing releases still requires owner approval.
+The repository is public. Publishing releases still requires owner approval.

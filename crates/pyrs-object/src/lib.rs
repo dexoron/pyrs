@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Initial shared dictionary handle. Restrict payloads to acyclic scalars until
-//! container traversal and cycle collection are available.
+//! Shared collections with scalar keys and runtime-defined payloads.
 use indexmap::IndexMap;
 use num_bigint::BigInt;
 use num_traits::FromPrimitive;
@@ -42,33 +41,41 @@ impl TryFrom<&Scalar> for Key {
     }
 }
 
-#[derive(Default, Clone)]
-pub struct Dict(Rc<RefCell<IndexMap<Key, (Scalar, Scalar)>>>);
-impl Dict {
+type Entries<T> = IndexMap<Key, (Scalar, T)>;
+
+#[derive(Clone)]
+pub struct Dict<T = Scalar>(Rc<RefCell<Entries<T>>>);
+impl<T> Default for Dict<T> {
+    fn default() -> Self {
+        Self(Rc::new(RefCell::new(IndexMap::new())))
+    }
+}
+impl<T: Clone> Dict<T> {
     pub fn len(&self) -> usize {
         self.0.borrow().len()
     }
     pub fn is_empty(&self) -> bool {
         self.0.borrow().is_empty()
     }
-    pub fn set(&self, key: Scalar, value: Scalar) -> Result<(), UnsupportedKey> {
+    pub fn set(&self, key: Scalar, value: T) -> Result<(), UnsupportedKey> {
         let canonical = Key::try_from(&key)?;
         // Keep the first key object even when a numerically equal key updates it.
-        self.0
-            .borrow_mut()
-            .entry(canonical)
-            .or_insert((key, Scalar::None))
-            .1 = value;
+        match self.0.borrow_mut().entry(canonical) {
+            indexmap::map::Entry::Occupied(mut entry) => entry.get_mut().1 = value,
+            indexmap::map::Entry::Vacant(entry) => {
+                entry.insert((key, value));
+            }
+        }
         Ok(())
     }
-    pub fn get(&self, key: Scalar) -> Result<Option<Scalar>, UnsupportedKey> {
+    pub fn get(&self, key: Scalar) -> Result<Option<T>, UnsupportedKey> {
         Ok(self
             .0
             .borrow()
             .get(&Key::try_from(&key)?)
             .map(|(_, v)| v.clone()))
     }
-    pub fn entry(&self, index: usize) -> Option<(Scalar, Scalar)> {
+    pub fn entry(&self, index: usize) -> Option<(Scalar, T)> {
         self.0
             .borrow()
             .get_index(index)
@@ -76,6 +83,14 @@ impl Dict {
     }
     pub fn identical(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
+    }
+    pub fn identity(&self) -> usize {
+        Rc::as_ptr(&self.0) as usize
+    }
+    pub fn visit_values(&self, mut visit: impl FnMut(&T)) {
+        for (_, value) in self.0.borrow().values() {
+            visit(value);
+        }
     }
 }
 
@@ -109,11 +124,15 @@ impl Set {
     }
 }
 
-/// Shared, acyclic storage for the scalar subset of Python lists.
-#[derive(Clone, Default)]
-pub struct List(Rc<RefCell<Vec<Scalar>>>);
-impl List {
-    pub fn new(items: Vec<Scalar>) -> Self {
+#[derive(Clone)]
+pub struct List<T = Scalar>(Rc<RefCell<Vec<T>>>);
+impl<T> Default for List<T> {
+    fn default() -> Self {
+        Self(Rc::new(RefCell::new(Vec::new())))
+    }
+}
+impl<T: Clone> List<T> {
+    pub fn new(items: Vec<T>) -> Self {
         Self(Rc::new(RefCell::new(items)))
     }
     pub fn len(&self) -> usize {
@@ -122,10 +141,10 @@ impl List {
     pub fn is_empty(&self) -> bool {
         self.0.borrow().is_empty()
     }
-    pub fn get(&self, index: usize) -> Option<Scalar> {
+    pub fn get(&self, index: usize) -> Option<T> {
         self.0.borrow().get(index).cloned()
     }
-    pub fn set(&self, index: usize, value: Scalar) -> bool {
+    pub fn set(&self, index: usize, value: T) -> bool {
         let mut items = self.0.borrow_mut();
         let Some(slot) = items.get_mut(index) else {
             return false;
@@ -133,19 +152,29 @@ impl List {
         *slot = value;
         true
     }
-    pub fn append(&self, value: Scalar) {
+    pub fn append(&self, value: T) {
         self.0.borrow_mut().push(value)
     }
-    pub fn replace_range(&self, range: std::ops::Range<usize>, values: Vec<Scalar>) {
+    pub fn replace_range(&self, range: std::ops::Range<usize>, values: Vec<T>) {
         self.0.borrow_mut().splice(range, values);
     }
-    pub fn snapshot(&self) -> Vec<Scalar> {
+    pub fn snapshot(&self) -> Vec<T> {
         self.0.borrow().clone()
     }
     pub fn identical(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
     }
+    pub fn identity(&self) -> usize {
+        Rc::as_ptr(&self.0) as usize
+    }
+    pub fn visit_values(&self, mut visit: impl FnMut(&T)) {
+        for value in self.0.borrow().iter() {
+            visit(value);
+        }
+    }
 }
 
 mod array;
 pub use array::Array;
+mod heap;
+pub use heap::Heap;

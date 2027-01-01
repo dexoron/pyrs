@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 pub use pyrs_ast::{Op, Unary};
 #[derive(Debug, Clone)]
+pub struct Function {
+    pub params: Vec<String>,
+    pub defaults: usize,
+    pub vararg: bool,
+    pub slots: usize,
+    pub body: Code,
+}
+
+#[derive(Debug, Clone)]
 pub enum Instruction {
     Int(String),
     Small(i64),
@@ -32,6 +41,7 @@ pub enum Instruction {
     Binary(Op),
     Pop,
     Call(usize),
+    CallKeywords(usize, Vec<String>),
     Return,
     /// Protected instructions end before the jump at end. Handlers start at end + 1.
     Try {
@@ -40,7 +50,7 @@ pub enum Instruction {
     },
     MatchException,
     Raise,
-    Function(usize, usize, Code),
+    Function(Function),
     Jump(usize),
     JumpFalse(usize),
     Iter,
@@ -57,9 +67,11 @@ pub fn disassemble(code: &[Instruction], out: &mut impl std::io::Write) -> std::
     ) -> std::io::Result<()> {
         for (pc, ins) in code.iter().enumerate() {
             write!(out, "{:indent$}{pc:04}  ", "")?;
-            if let Instruction::Function(argc, slots, body) = ins {
+            if let Instruction::Function(f) = ins {
+                let argc = f.params.len();
+                let slots = f.slots;
                 writeln!(out, "Function(args={argc}, locals={slots})")?;
-                listing(body, out, indent + 4)?;
+                listing(&f.body, out, indent + 4)?;
             } else {
                 writeln!(out, "{ins:?}")?;
             }

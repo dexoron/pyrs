@@ -110,12 +110,22 @@ fn emit(e: &Expr, out: &mut Code) -> Result<()> {
             }
             I::Method(name.clone(), args.len())
         }
-        Expr::Call(f, args, kw) if kw.is_empty() => {
+        Expr::Call(f, args, kw) => {
             emit(f, out)?;
             for arg in args {
                 emit(arg, out)?
             }
-            I::Call(args.len())
+            if kw.is_empty() {
+                I::Call(args.len())
+            } else {
+                for (_, value) in kw {
+                    emit(value, out)?;
+                }
+                I::CallKeywords(
+                    args.len(),
+                    kw.iter().map(|(name, _)| name.clone()).collect(),
+                )
+            }
         }
         _ => return Err("NotImplementedError: expression in compiler".into()),
     };
@@ -253,9 +263,7 @@ fn block(body: &[Stmt], out: &mut Code, loops: &mut Vec<Loop>) -> Result<()> {
                     out[pc] = I::Jump(out.len());
                 }
             }
-            Stmt::Def(f)
-                if f.defaults.is_empty() && f.decorators.is_empty() && f.vararg.is_none() =>
-            {
+            Stmt::Def(f) if f.decorators.is_empty() => {
                 let (n, args) = (&f.name, &f.params);
                 let mut code = compile(&f.body)?;
                 // Python binds a name throughout the function, even before its first assignment.
@@ -265,6 +273,11 @@ fn block(body: &[Stmt], out: &mut Code, loops: &mut Vec<Loop>) -> Result<()> {
                     .enumerate()
                     .map(|(i, name)| (name, i))
                     .collect();
+                if let Some(vararg) = &f.vararg
+                    && names.insert(vararg.clone(), args.len()).is_some()
+                {
+                    return Err("SyntaxError: duplicate argument in function definition".into());
+                }
                 for ins in &code {
                     if let I::Store(name) = ins {
                         let slot = names.len();
@@ -285,7 +298,16 @@ fn block(body: &[Stmt], out: &mut Code, loops: &mut Vec<Loop>) -> Result<()> {
                         _ => {}
                     }
                 }
-                out.push(I::Function(args.len(), names.len(), code));
+                for default in &f.defaults {
+                    emit(default, out)?;
+                }
+                out.push(I::Function(pyrs_bytecode::Function {
+                    params: args.clone(),
+                    defaults: f.defaults.len(),
+                    vararg: f.vararg.is_some(),
+                    slots: names.len(),
+                    body: code,
+                }));
                 out.push(I::Store(n.clone()))
             }
             Stmt::If(test, yes, no) => {
