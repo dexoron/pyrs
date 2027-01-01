@@ -31,7 +31,7 @@ from runners.build import (
     runtime_env,
     tool,
 )
-from runners.measure import allocations, measure
+from runners.measure import allocations, measure, validate
 
 
 def dump(path, value):
@@ -45,6 +45,24 @@ def version(cmd, **kwargs):
         return capture(cmd, stderr=sp.STDOUT, **kwargs).splitlines()[0]
     except (OSError, sp.SubprocessError, IndexError):
         return None
+
+
+def reference_outputs(cases, logs, built, scratch):
+    """Run the pinned oracle once per workload, outside the timed series."""
+    target = tomllib.loads((ROOT / "upstream.toml").read_text())["cpython"]["version"]
+    env = runtime_env("cp314")
+    binary = interpreter("cp314")
+    actual = capture(
+        [binary, "-c", "import sys; print(sys.implementation.name, sys.version.split()[0])"],
+        env=env,
+    )
+    if actual != f"cpython {target}":
+        raise ValueError(f"CP314 must point to CPython {target}, got {actual}")
+    outputs = {}
+    for name, case in cases.items():
+        cmd, _, _ = prepare("cp314", name, case, 1, logs, built, scratch)
+        outputs[name] = validate(cmd, env, case)
+    return {"version": target, "outputs": outputs}
 
 
 def load_snapshot(cpu):
@@ -201,12 +219,16 @@ def main():
     env["versions"]["pyrs"] = tomllib.loads((ROOT / "Cargo.toml").read_text())[
         "workspace"
     ]["package"]["version"]
+    built = {}
+    scratch = tempfile.TemporaryDirectory(dir=BUILD)
+    try:
+        env["reference"] = reference_outputs(cases, logs, built, scratch.name)
+    except (OSError, sp.SubprocessError, ValueError) as err:
+        ap.error(f"CPython reference failed: {err}")
     dump(folder / "environment.json", env)
     lib = BUILD / "allocation.so"
     sp.run(["gcc", "-shared", "-fPIC", BASE / "runners/alloc.c", "-o", lib], check=True)
-    scratch = tempfile.TemporaryDirectory(dir=BUILD)
     rows = []
-    built = {}
     for key in keys:
         groups, mode, label = TYPES[key]
         for name, case in cases.items():
@@ -246,6 +268,9 @@ def main():
                     build_scope="suite" if key in SHARED else "test" if build else None,
                 )
                 runenv = runtime_env(key)
+                if key in PYRS:
+                    validate(cmd, runenv, case)
+                    row["compatible"] = True
                 row.update(
                     measure(cmd, runenv, case, args.cpu, args.warmups, args.runs, log)
                 )
@@ -271,6 +296,8 @@ def main():
                     except (sp.SubprocessError, OSError, ValueError) as err:
                         row["allocation_error"] = str(err)
             except (OSError, sp.SubprocessError, RuntimeError, ValueError) as err:
+                if key in PYRS and "compatible" not in row:
+                    row["compatible"] = False
                 reason = str(err)
                 if log.exists() and log.stat().st_size:
                     reason = log.read_text(errors="replace").strip().splitlines()[-1]
@@ -290,6 +317,8 @@ def main():
                         )
                         reason = reason.replace(scratch.name + "/", "")
                 if str(err).startswith("wrong output"):
+                    if key in PYRS:
+                        row["compatible"] = False
                     reason = str(err)
                 row.update(status="error", reason=reason[:350])
             finally:

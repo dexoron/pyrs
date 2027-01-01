@@ -6,7 +6,7 @@ Python, reimplemented in Rust. [Русский](README_ru.md)
 
 Experimental work toward Preview 1. The [CPython target](upstream.toml) identifies the test oracle. Only a small subset runs today.
 
-[Collatz comparison across eight Python configurations](docs/collatz.md) (Russian). The VM supports integer //, %, &, >>, simple name +=, conditional expressions and basic tuples. String elements in printed tuples are pending.
+[Collatz comparison across eight Python configurations](docs/collatz.md) (Russian). The VM supports integer //, %, &, >>, simple name +=, conditional expressions and basic tuples.
 
 The default adaptive VM specializes short integer expressions in hot function loops. Use `--engine=vm` for baseline dispatch and `--stats` to print counters to stderr. [Benchmarks and optional PGO build](docs/adaptive.md) (Russian).
 
@@ -27,7 +27,9 @@ benchmark/run.sh --suite native --quick --tests collatz collatz_opt mandelbrot
 
 Run `benchmark/run.sh --quick --tests collatz fibonacci --only pyrs cp314`. The [Linux benchmark guide](benchmark/README.md) covers setup, shared sources, measurements and PNG/CSV/Markdown reports.
 
-The current subset includes scalar lists and dictionaries, tuple indexing, unpacking, full-copy slices, Unicode iteration and basic floating-point arithmetic. The built-in modules expose math.sqrt, json.loads for scalars and flat arrays, and re.finditer for a subset of patterns. See the [development plan](docs/plan-ru.md) and [core design](docs/adr/0005-core-ru.md) in Russian.
+The benchmark runner checks the selected workloads against CPython 3.14.11 before timing. Set `CP314` to the pinned interpreter if automatic discovery selects another version. The separate `tests/compatibility.py` suite reports the fraction of 30 fixed language probes matching CPython per engine. Unsupported programs count toward the total.
+
+The VM supports scalar lists, insertion-ordered dictionaries, basic sets, tuple unpacking, stepped slices of lists, strings and tuples, and scalar list slice assignment. It supports `iter`, `next`, dictionary views, mixed integer/float comparisons and float floor division and remainder. Built-in exports support direct calls and `from ... import ...` for math.sqrt, json.loads, re.finditer and the pyrs arrays. See the [roadmap](docs/plan-ru.md) and [design record](docs/adr/0006-semantics-ru.md) in Russian.
 
 ## Build and run
 
@@ -71,8 +73,9 @@ See [measurements and reproduction steps](docs/build-profiles.md) (Russian).
 
 - Implemented for selected cases: integer addition, subtraction, multiplication, nonnegative powers and comparisons, Unicode strings, booleans, None, assignments, if/elif/else, while, for over range, positional functions, recursion, print and string len.
 - Experimental: stack VM, local scope and errors. Range uses signed 64-bit arguments. Power and string repetition have size limits. Diagnostics lack Python tracebacks.
-- Unsupported: nested mutable containers, full slices, exception handling, general imports, most of the standard library and interactive REPL.
-- Planned next: source locations, container traversal, ordered dictionaries and exception handlers. Wider JIT coverage and AOT remain future work.
+- Basic exceptions support `raise`, typed or bare `except`, `else` and unwinding across calls. Handler bindings, bare re-raise, `finally` and Python tracebacks are pending.
+- Unsupported: nested mutable containers, general imports, most of the standard library and interactive REPL. Set iteration currently follows insertion order.
+- Planned next: source locations, object traversal, exception state and module loading.
 
 ## Architecture and contributing
 
@@ -84,8 +87,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 python3.14 tests/differential.py target/debug/pyrs
 python3.14 tests/loop_oracle.py target/debug/pyrs
+python3.14 tests/compatibility.py target/debug/pyrs
 ```
 
-Both Python checks require CPython 3.14.11. The differential suite checks stdout, exit status and error class. The loop suite checks generated programs. Substitute the actual binary path for custom Cargo targets. The local benchmarks cover only the workloads listed in the report.
+These checks require CPython 3.14.11. The differential suite and semantic probes compare stdout, exit status and error class. The loop suite checks generated programs. Substitute the actual binary path for custom Cargo targets. The local benchmarks cover only the workloads listed in the report.
 
 [Licensing](LICENSING.md) · [Dependencies](THIRD-PARTY-NOTICES.md)

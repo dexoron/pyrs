@@ -41,11 +41,15 @@ fn emit(e: &Expr, out: &mut Code) -> Result<()> {
             I::Binary(*op)
         }
         Expr::Float(n) => I::Float(*n),
-        Expr::List(items) => {
+        Expr::List(items) | Expr::Set(items) => {
             for item in items {
                 emit(item, out)?
             }
-            I::List(items.len())
+            if matches!(e, Expr::Set(_)) {
+                I::Set(items.len())
+            } else {
+                I::List(items.len())
+            }
         }
         Expr::Dict(items) => {
             for (k, v) in items {
@@ -58,7 +62,16 @@ fn emit(e: &Expr, out: &mut Code) -> Result<()> {
             emit(value, out)?;
             I::Unary(*op)
         }
-        Expr::Slice(None, None, None) => I::Slice,
+        Expr::Slice(start, stop, step) => {
+            for bound in [start, stop, step] {
+                if let Some(value) = bound {
+                    emit(value, out)?;
+                } else {
+                    out.push(I::None);
+                }
+            }
+            I::Slice
+        }
         Expr::And(a, b) | Expr::Or(a, b) => {
             emit(a, out)?;
             out.push(I::Copy);
@@ -142,6 +155,14 @@ fn block(body: &[Stmt], out: &mut Code, loops: &mut Vec<Loop>) -> Result<()> {
                 out.push(I::ImportModule(module.clone()));
                 out.push(I::Store(alias.as_ref().unwrap_or(module).clone()))
             }
+            Stmt::ImportFrom(module, names)
+                if matches!(module.as_str(), "math" | "json" | "re" | "pyrs") =>
+            {
+                for (name, alias) in names {
+                    out.push(I::ImportFrom(module.clone(), name.clone()));
+                    out.push(I::Store(alias.as_ref().unwrap_or(name).clone()));
+                }
+            }
             Stmt::Assign(targets, e) => {
                 emit(e, out)?;
                 for (i, target) in targets.iter().enumerate() {
@@ -188,6 +209,49 @@ fn block(body: &[Stmt], out: &mut Code, loops: &mut Vec<Loop>) -> Result<()> {
             Stmt::Return(e) => {
                 emit(e, out)?;
                 out.push(I::Return)
+            }
+            Stmt::Raise(Some(e)) => {
+                emit(e, out)?;
+                out.push(I::Raise)
+            }
+            Stmt::Try(body, handlers, otherwise, final_body) if final_body.is_empty() => {
+                let start = out.len();
+                let depth = loops.iter().filter(|l| l.iterator).count();
+                out.push(I::Try { end: 0, depth });
+                block(body, out, loops)?;
+                let end = out.len();
+                out[start] = I::Try { end, depth };
+                out.push(I::Jump(0));
+                let mut exits = Vec::new();
+                for handler in handlers {
+                    if handler.name.is_some() {
+                        return Err("NotImplementedError: exception binding".into());
+                    }
+                    let skip = match &handler.kind {
+                        Some(Expr::Name(name)) => {
+                            out.push(I::Load(name.clone()));
+                            out.push(I::MatchException);
+                            let pc = out.len();
+                            out.push(I::JumpFalse(0));
+                            Some(pc)
+                        }
+                        None => None,
+                        _ => return Err("NotImplementedError: exception handler type".into()),
+                    };
+                    out.push(I::Pop);
+                    block(&handler.body, out, loops)?;
+                    exits.push(out.len());
+                    out.push(I::Jump(0));
+                    if let Some(pc) = skip {
+                        out[pc] = I::JumpFalse(out.len());
+                    }
+                }
+                out.push(I::Raise);
+                out[end] = I::Jump(out.len());
+                block(otherwise, out, loops)?;
+                for pc in exits {
+                    out[pc] = I::Jump(out.len());
+                }
             }
             Stmt::Def(f)
                 if f.defaults.is_empty() && f.decorators.is_empty() && f.vararg.is_none() =>

@@ -1,14 +1,46 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Run from the workspace root with a built pyrs executable."""
-import subprocess
 import sys
-import tomllib
-from pathlib import Path
 
-target = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"].split("-")[0]
-if sys.implementation.name != "cpython" or sys.version.split()[0] != target:
-    sys.exit(f"Requires CPython {target}")
+from oracle import engines, run
+
 cases = [
+    "from math import sqrt as root\nfrom json import loads\nprint(root(9), loads('[2, 4]'))",
+    "from re import finditer as find\nfor m in find('[a-z]+','ab 12 cd'): print(m.group())",
+    "try: from math import missing\nexcept ImportError: print('missing')",
+    "def f():\n from math import sqrt\n return sqrt(9)\nprint(f())",
+    "a=[1,2]; it=iter(a); b=it; print(next(it),next(b),next(it,42),iter(it) is it); a.append(3); print(next(it,0))",
+    "it=iter(range(6,0,-2)); print(next(it)); print(list(it)); next(it)",
+    "it=iter('ю🐍x'); print(next(it));\nfor x in it: print(x)\nprint(next(it,None))",
+    "it=iter({'a':1,'b':2}.items()); print(next(it)); print(next(it))",
+    "try: next(iter([]))\nexcept StopIteration: print('end')",
+    "print(2**53+1==float(2**53),2**53+1>float(2**53),-2**90<-1.5, 0>-0.5,1<1.5,1.5>1)",
+    "print(2**1000 < float('inf'),float('nan') != 0, 0 <= float('nan'), 1.0==True)",
+    "def fail(x): return 1//x\ndef run(): return fail(0)\ntry: print(7,run())\nexcept ValueError: print(1)\nexcept ArithmeticError: print(2)\nelse: print(3)\nprint(4)",
+    "try: print(1)\nexcept: print(2)\nelse: print(3)",
+    "try:\n try: raise ValueError('bad')\n except KeyError: print(1)\nexcept Exception: print(2)",
+    "def f():\n try: return {}[1]\n except LookupError: return 'missing'\nprint(f(),f())",
+    "for i in range(5):\n try:\n  if i==1: continue\n  if i==3: break\n  print(1//i)\n except ZeroDivisionError: print('zero')\nelse: print('done')",
+    "try:\n for x in range(2):\n  for y in range(2): raise ValueError\nexcept ValueError: print('caught')",
+    "try: 1/0\nexcept ZeroDivisionError: raise TypeError('bad')",
+    "try: print(1)\nexcept: print(2)\nelse: raise ValueError('bad')",
+    "raise ValueError('bad')", "raise 1",
+    "d={True:'first', 's':2, 1.0:'last', -0.0:3, 0:4, None:5}; print(d,list(d),d is d)",
+    "d={2**100:1, 0.5:2, 1e100:3}; print(d[float(2**100)],d[0.5],d[int(1e100)])",
+    "d=dict(); v=d.values(); d['a']=2; d['b']=3; print(list(v),list(d.keys()));\nfor k,x in d.items(): d[k]=x+1; print(k,x)\nprint(d)",
+    "d={1:2}\nfor k in d: d[2]=3",
+    "print({[]:0})",
+    "s={1,True,1.0,2.5}; t=s; t.add(3); print(len(s),3 in s,s is t, s==None)",
+    "s=set('абб'); print(len(s), 'а' in s, 'в' not in s, set());\nfor x in s: s.add('z')",
+    "print({[]})",
+    "for x in (1, 'a', (2,3)): print(x)\nprint(2 in (3,2))",
+    "a=list(range(6)); print(a[::-1],a[4:0:-2],a[:-1:-1],a[2**90::-2**100],a[-2**90:2**90:3])",
+    "print('🐍абв'[::2], '🐍абв'[::-1], (1,2,3,4)[1:-1], ()[::-1])",
+    "a=[1,2,3]; b=a; a[1:2]=a; a[3:2]=[0]; a[::-1]=a; print(b); a[::2]=range(3); print(a)",
+    "a=[1,2,3]; a[::2]=[0]",
+    "print('a'[::0])", "print([1,2][1.5:])",
+    "print(-7.5//2, 7.5%-2, -8.0%4, 8.0%-4, 1.0//0.1, 0.0//-2.0)",
+    "print(2.0%0)",
     "a=[1,2,3]; b=a; b.append(4); print(a,a is b,a[-1]); c=b[:]; c[0]=0; print(a,c)",
     "a=[1,2]; a[0],a[1]=a[1],a[0]; a[0]+=2; print(a)",
     "a=b=[1.0]*3; a[-1]=2.5; print(b,len(a),int(-2.7),3/2)",
@@ -73,22 +105,14 @@ cases.extend([
     "def f(n):\n while n:\n  n=n-1\n return n\ndef g(x): return x+1\nprint(f(40),g(2),f(30))",
     "def f(x):\n if x: a=123\n return a\nprint(f(1)); f(0)",
 ])
-
-def run(binary, args):
-    p = subprocess.run([binary, *args], capture_output=True, timeout=5)
-    error = p.stderr.decode().strip().splitlines()
-    return p.returncode, p.stdout, error[-1].split(':')[0] if error else ''
-
-engines = ["vm", "adaptive"]
-if "--engine=cranelift" in subprocess.check_output([sys.argv[1], "--help"], text=True):
-    engines.append("cranelift")
-failures = 0
-for args in [["examples/fib.py"], *[["-c", src] for src in cases]]:
-    expected = run(sys.executable, args)
-    for engine in engines:
-        actual = run(sys.argv[1], [f"--engine={engine}", *args])
-        if actual != expected:
-            print(engine, args, expected, actual)
-            failures += 1
-print(f"{len(cases)+1} cases x {len(engines)} engines, {failures} failures")
-sys.exit(bool(failures))
+if __name__ == "__main__":
+    failures = 0
+    for args in [["examples/fib.py"], *[["-c", src] for src in cases]]:
+        expected = run(sys.executable, args)
+        for engine in engines:
+            actual = run(sys.argv[1], [f"--engine={engine}", *args])
+            if actual != expected:
+                print(engine, args, expected, actual)
+                failures += 1
+    print(f"{len(cases)+1} cases x {len(engines)} engines, {failures} failures")
+    sys.exit(bool(failures))

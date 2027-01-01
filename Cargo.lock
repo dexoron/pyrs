@@ -609,7 +609,9 @@ dependencies = [
 name = "pyrs-object"
 version = "3.14.11-pr.1"
 dependencies = [
+ "indexmap",
  "num-bigint",
+ "num-traits",
 ]
 
 [[package]]

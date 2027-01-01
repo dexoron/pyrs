@@ -9,6 +9,16 @@ from statistics import median, pstdev
 clock = time.perf_counter_ns
 
 
+def validate(cmd, env, case):
+    result = sp.run(
+        cmd, env=env, input=f"{case['n']}\n", capture_output=True,
+        text=True, timeout=30, check=True,
+    )
+    if result.stdout.splitlines() != ["READY", case["expected"]]:
+        raise ValueError(f"wrong output: {result.stdout!r} expected {case['expected']!r}")
+    return case["expected"]
+
+
 def metric(log, key):
     match = re.search(r"^" + key + r" (\d+)$", log, re.MULTILINE)
     return int(match[1]) if match else None
@@ -35,7 +45,7 @@ def measure(cmd, env, case, cpu, warm, runs, log):
             data = proc.stdout.readline()
             if not data:
                 raise RuntimeError("worker exited early")
-            return data.decode().strip()
+            return data.decode().rstrip("\r\n")
 
         try:
             ready = receive()
@@ -49,7 +59,7 @@ def measure(cmd, env, case, cpu, warm, runs, log):
                 proc.stdin.write(payload)
                 value = receive()
                 samples.append(clock() - before)
-                if value.replace(" ", "") != case["expected"].replace(" ", ""):
+                if value != case["expected"]:
                     raise ValueError(
                         f"wrong output: {value!r} expected {case['expected']}"
                     )

@@ -82,6 +82,7 @@ pub enum Expr {
     Compare(Box<Expr>, Vec<(Op, Expr)>),
     Tuple(Vec<Expr>),
     List(Vec<Expr>),
+    Set(Vec<Expr>),
     Dict(Vec<(Expr, Expr)>),
     Index(Box<Expr>, Box<Expr>),
     Slice(Option<Box<Expr>>, Option<Box<Expr>>, Option<Box<Expr>>),

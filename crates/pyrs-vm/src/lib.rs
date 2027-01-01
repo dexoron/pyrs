@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 mod adaptive;
+mod fault;
+use fault::{Exception, Fault, Kind};
 mod modules;
 mod numeric;
 mod sequence;
@@ -9,35 +11,48 @@ use pyrs_object::{Array, List};
 mod jit;
 use num_bigint::BigInt;
 use pyrs_bytecode::{Code, Instruction as I, Op};
-use pyrs_object::{Dict, Scalar as Item};
+use pyrs_object::{Dict, Scalar as Item, Set};
 use std::{collections::HashMap, io::Write};
-type Result<T> = std::result::Result<T, String>;
+type Result<T> = std::result::Result<T, Fault>;
 #[derive(Clone)]
 enum Value<'a> {
     Int(BigInt),
     Small(i64),
     Float(f64),
     Module(&'a str),
+    Export(modules::Export),
     Matches(std::rc::Rc<std::cell::RefCell<modules::Matches>>),
     Match(String),
-    Slice,
+    Slice(Box<[Value<'a>; 3]>),
     List(List),
     Integers(Array<i64>),
     Floats(Array<f64>),
-    ListIter(List, usize),
+    Iter(std::rc::Rc<std::cell::RefCell<sequence::Iter<'a>>>),
+    DictView(Dict, sequence::View),
+    Set(Set),
     Char(char),
     Tuple(std::rc::Rc<[Value<'a>]>),
     Str(String),
-    Chars(String, usize),
     Dict(Dict),
     Bool(bool),
     None,
     Function(usize, usize, &'a Code),
     Builtin(&'static str),
+    ExceptionType(Kind),
+    Exception(Exception),
     Range(i64, i64, i64),
 }
 use Value as V;
 impl Value<'_> {
+    fn key(&self) -> Result<Item> {
+        match self {
+            V::List(_) | V::Dict(_) | V::Set(_) | V::Slice(_) => {
+                Err(Kind::TypeError.error("unhashable type"))
+            }
+            _ => self.scalar(),
+        }
+    }
+
     fn scalar(&self) -> Result<Item> {
         Ok(match self {
             V::Int(n) => Item::Int(n.clone()),
@@ -47,7 +62,7 @@ impl Value<'_> {
             V::Str(s) => Item::Str(s.clone()),
             V::Bool(b) => Item::Bool(*b),
             V::None => Item::None,
-            _ => return Err("NotImplementedError: non-scalar container item".into()),
+            _ => return Err(Fault::Unsupported("non-scalar container item".into())),
         })
     }
     fn from_item(item: Item) -> Self {
@@ -70,6 +85,8 @@ impl Value<'_> {
             V::Float(x) => *x != 0.0,
             V::Tuple(v) => !v.is_empty(),
             V::Dict(d) => !d.is_empty(),
+            V::DictView(d, _) => !d.is_empty(),
+            V::Set(s) => !s.is_empty(),
             V::Int(n) => n != &BigInt::ZERO,
             V::Bool(b) => *b,
             V::None => false,
@@ -128,7 +145,7 @@ impl Value<'_> {
                         "{mantissa}e{:+03}",
                         exponent
                             .parse::<i32>()
-                            .map_err(|_| "ValueError: exponent")?
+                            .map_err(|_| Kind::ValueError.error("exponent"))?
                     );
                 }
                 text.to_lowercase()
@@ -141,6 +158,29 @@ impl Value<'_> {
                     .collect::<Result<Vec<_>>>()?
                     .join(", ")
             ),
+            V::Dict(d) => {
+                let mut parts = Vec::with_capacity(d.len());
+                for i in 0..d.len() {
+                    let (key, value) = d
+                        .entry(i)
+                        .ok_or(Fault::System("missing dictionary entry"))?;
+                    parts.push(format!(
+                        "{}: {}",
+                        V::from_item(key).repr()?,
+                        V::from_item(value).repr()?
+                    ));
+                }
+                format!("{{{}}}", parts.join(", "))
+            }
+            V::Set(s) if s.is_empty() => "set()".into(),
+            V::Set(s) => {
+                let mut parts = Vec::with_capacity(s.len());
+                for i in 0..s.len() {
+                    let item = s.get(i).ok_or(Fault::System("missing set entry"))?;
+                    parts.push(V::from_item(item).repr()?);
+                }
+                format!("{{{}}}", parts.join(", "))
+            }
             V::Tuple(v) => {
                 let mut parts = vec![];
                 for item in v.iter() {
@@ -156,8 +196,9 @@ impl Value<'_> {
             V::Bool(true) => "True".into(),
             V::Bool(false) => "False".into(),
             V::None => "None".into(),
+            V::Exception(e) => e.message.clone(),
             V::Str(s) => s.clone(),
-            _ => return Err("NotImplementedError: object display".into()),
+            _ => return Err(Fault::Unsupported("object display".into())),
         })
     }
 }
@@ -167,7 +208,7 @@ enum Scalar {
     Bool(bool),
 }
 impl Scalar {
-    fn value(self) -> V<'static> {
+    fn value<'a>(self) -> V<'a> {
         match self {
             Self::Int(n) => V::Small(n),
             Self::Bool(b) => V::Bool(b),
@@ -175,7 +216,7 @@ impl Scalar {
     }
 }
 #[inline]
-fn small_binary(a: i64, op: Op, b: i64) -> Option<V<'static>> {
+fn small_binary<'a>(a: i64, op: Op, b: i64) -> Option<V<'a>> {
     scalar_binary(a, op, b).map(Scalar::value)
 }
 // None requests the general integer path, including overflow and arithmetic errors.
@@ -214,13 +255,17 @@ fn binary<'a>(a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> {
     if matches!(op, Op::Is | Op::IsNot) {
         let equal = match (&a, &b) {
             (V::List(l), V::List(r)) => l.identical(r),
+            (V::Dict(l), V::Dict(r)) => l.identical(r),
+            (V::Set(l), V::Set(r)) => l.identical(r),
+            (V::Iter(l), V::Iter(r)) => std::rc::Rc::ptr_eq(l, r),
+            (V::Matches(l), V::Matches(r)) => std::rc::Rc::ptr_eq(l, r),
             (V::Integers(l), V::Integers(r)) => l.identical(r),
             (V::Floats(l), V::Floats(r)) => l.identical(r),
             (V::None, V::None) => true,
             (V::None, _) | (_, V::None) => false,
             (V::Bool(l), V::Bool(r)) => l == r,
             (V::Tuple(l), V::Tuple(r)) => std::rc::Rc::ptr_eq(l, r),
-            _ => return Err("NotImplementedError: identity comparison".into()),
+            _ => return Err(Fault::Unsupported("identity comparison".into())),
         };
         return Ok(V::Bool(equal != matches!(op, Op::IsNot)));
     }
@@ -229,12 +274,25 @@ fn binary<'a>(a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> {
             V::Str(s) => match a {
                 V::Str(x) => s.contains(&x),
                 V::Char(c) => s.contains(c),
-                _ => return Err("TypeError: expected a string".into()),
+                _ => return Err(Kind::TypeError.error("expected a string")),
             },
             V::Dict(d) => d
-                .get(a.scalar()?)
-                .map_err(|_| "NotImplementedError: float key")?
+                .get(a.key()?)
+                .map_err(|_| Fault::Unsupported("NaN key".into()))?
                 .is_some(),
+            V::Set(s) => s
+                .contains(&a.key()?)
+                .map_err(|_| Fault::Unsupported("NaN key".into()))?,
+            V::Tuple(t) => {
+                let mut found = false;
+                for item in t.iter() {
+                    if matches!(binary(a.clone(), Op::Eq, item.clone())?, V::Bool(true)) {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            }
             V::List(l) => {
                 let mut found = false;
                 for item in l.snapshot() {
@@ -248,7 +306,7 @@ fn binary<'a>(a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> {
                 }
                 found
             }
-            _ => return Err("NotImplementedError: membership".into()),
+            _ => return Err(Fault::Unsupported("membership".into())),
         };
         return Ok(V::Bool(found != matches!(op, Op::NotIn)));
     }
@@ -256,6 +314,17 @@ fn binary<'a>(a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> {
         return Ok(V::Bool(
             (matches!(a, V::None) && matches!(b, V::None)) == matches!(op, Op::Eq),
         ));
+    }
+    if op.is_comparison() {
+        match (&a, &b) {
+            (V::Float(x), int @ (V::Small(_) | V::Bool(_) | V::Int(_))) => {
+                return Ok(V::Bool(numeric::compare_mixed(int, *x, op, true)?));
+            }
+            (int @ (V::Small(_) | V::Bool(_) | V::Int(_)), V::Float(x)) => {
+                return Ok(V::Bool(numeric::compare_mixed(int, *x, op, false)?));
+            }
+            _ => {}
+        }
     }
     if matches!(a, V::Float(_)) || matches!(b, V::Float(_)) {
         return numeric::float_op(numeric::number(&a)?, op, numeric::number(&b)?);
@@ -272,9 +341,10 @@ fn binary<'a>(a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> {
         (V::List(l), V::Small(n)) | (V::Small(n), V::List(l)) if matches!(op, Op::Mul) => {
             let mut items = vec![];
             if n > 0 && !l.is_empty() {
-                let n = usize::try_from(n).map_err(|_| "OverflowError: repeat count")?;
+                let n =
+                    usize::try_from(n).map_err(|_| Kind::OverflowError.error("repeat count"))?;
                 if l.len().saturating_mul(n) > 2_000_000 {
-                    return Err("MemoryError: list too large".into());
+                    return Err(Kind::MemoryError.error("list too large"));
                 }
                 let values = l.snapshot();
                 for _ in 0..n {
@@ -304,24 +374,25 @@ fn binary<'a>(a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> {
             Op::BitXor => V::Int(a ^ b),
             Op::LShift => {
                 if b < BigInt::ZERO {
-                    return Err("ValueError: negative shift count".into());
+                    return Err(Kind::ValueError.error("negative shift count"));
                 }
-                let shift = u64::try_from(b).map_err(|_| "OverflowError: shift count")?;
+                let shift =
+                    u64::try_from(b).map_err(|_| Kind::OverflowError.error("shift count"))?;
                 if shift > 16_000_000 {
-                    return Err("MemoryError: shift too large".into());
+                    return Err(Kind::MemoryError.error("shift too large"));
                 }
                 V::Int(a << shift)
             }
             Op::RShift => {
                 if b < BigInt::ZERO {
-                    return Err("ValueError: negative shift count".into());
+                    return Err(Kind::ValueError.error("negative shift count"));
                 }
                 let shift = u64::try_from(b).unwrap_or(u64::MAX).min(a.bits());
                 V::Int(a >> shift)
             }
             Op::FloorDiv | Op::Mod => {
                 if b == BigInt::ZERO {
-                    return Err("ZeroDivisionError: integer division or modulo by zero".into());
+                    return Err(Kind::ZeroDivisionError.error("integer division or modulo by zero"));
                 }
                 let rem = &a % &b;
                 let adjust = rem != BigInt::ZERO && rem.sign() != b.sign();
@@ -332,14 +403,14 @@ fn binary<'a>(a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> {
                 })
             }
             Op::Pow => {
-                let n = u32::try_from(b).map_err(|_| "NotImplementedError: exponent")?;
+                let n = u32::try_from(b).map_err(|_| Fault::Unsupported("exponent".into()))?;
                 if a.bits().saturating_mul(n.into()) > 16_000_000 {
-                    return Err("MemoryError: power too large".into());
+                    return Err(Kind::MemoryError.error("power too large"));
                 }
                 V::Int(a.pow(n))
             }
             Op::Div if b == BigInt::ZERO => {
-                return Err("ZeroDivisionError: division by zero".into());
+                return Err(Kind::ZeroDivisionError.error("division by zero"));
             }
             Op::Div => {
                 return numeric::float_op(
@@ -354,31 +425,47 @@ fn binary<'a>(a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> {
             Op::Ge => V::Bool(a >= b),
             Op::Eq => V::Bool(a == b),
             Op::Ne => V::Bool(a != b),
-            _ => return Err("NotImplementedError: integer operation".into()),
+            _ => return Err(Fault::Unsupported("integer operation".into())),
         }),
         (V::Str(a), V::Str(b)) if matches!(op, Op::Add) => Ok(V::Str(a + &b)),
         (V::Str(s), V::Int(n)) | (V::Int(n), V::Str(s)) if matches!(op, Op::Mul) => {
             if s.is_empty() || n <= BigInt::ZERO {
                 return Ok(V::Str(String::new()));
             }
-            let count = usize::try_from(n).map_err(|_| "OverflowError: repeat count")?;
+            let count =
+                usize::try_from(n).map_err(|_| Kind::OverflowError.error("repeat count"))?;
             if s.len().saturating_mul(count) > 64 * 1024 * 1024 {
-                return Err("MemoryError: string too large".into());
+                return Err(Kind::MemoryError.error("string too large"));
             }
             Ok(V::Str(s.repeat(count)))
         }
-        _ => Err("NotImplementedError: operand types".into()),
+        _ => Err(Fault::Unsupported("operand types".into())),
     }
 }
 fn builtin<'a>(name: &str, args: &[V<'a>], output: &mut impl Write) -> Result<V<'a>> {
     match (name, args) {
         ("print", _) => {
             let parts = args.iter().map(V::display).collect::<Result<Vec<_>>>()?;
-            writeln!(output, "{}", parts.join(" ")).map_err(|e| format!("OSError: {e}"))?;
+            writeln!(output, "{}", parts.join(" "))
+                .map_err(|e| Kind::OSError.error(format!("{e}")))?;
             Ok(V::None)
         }
         ("list", []) => Ok(V::List(List::default())),
         ("list", [arg]) => Ok(V::List(sequence::list(arg.clone())?)),
+        ("iter", [arg]) => sequence::iterator(arg.clone()),
+        ("next", [arg] | [arg, _]) => sequence::next(arg)?
+            .or_else(|| args.get(1).cloned())
+            .ok_or_else(|| Kind::StopIteration.error("")),
+        ("set", []) => Ok(V::Set(Set::default())),
+        ("set", [arg]) => {
+            let set = Set::default();
+            for item in sequence::list(arg.clone())?.snapshot() {
+                set.add(item)
+                    .map_err(|_| Fault::Unsupported("NaN key".into()))?;
+            }
+            Ok(V::Set(set))
+        }
+        ("dict", []) => Ok(V::Dict(Dict::default())),
         ("int", [V::Small(n)]) => Ok(V::Small(*n)),
         ("int", [V::Float(x)]) if *x >= i64::MIN as f64 && *x < 9223372036854775808.0 => {
             Ok(V::Small(*x as i64))
@@ -388,38 +475,40 @@ fn builtin<'a>(name: &str, args: &[V<'a>], output: &mut impl Write) -> Result<V<
             .trim()
             .parse::<f64>()
             .map(V::Float)
-            .map_err(|_| "ValueError: invalid float".into()),
+            .map_err(|_| Kind::ValueError.error("invalid float")),
         ("float", [arg]) => Ok(V::Float(numeric::number(arg)?)),
         ("len", [V::Integers(a)]) => Ok(V::Small(a.len() as i64)),
         ("len", [V::Floats(a)]) => Ok(V::Small(a.len() as i64)),
         ("len", [V::List(l)]) => Ok(V::Small(l.len() as i64)),
         ("len", [V::Char(_)]) => Ok(V::Small(1)),
         ("ord", [V::Char(c)]) => Ok(V::Small(*c as i64)),
-        ("len", [V::Dict(d)]) => Ok(V::Int(d.len().into())),
+        ("len", [V::Dict(d) | V::DictView(d, _)]) => Ok(V::Int(d.len().into())),
+        ("len", [V::Set(s)]) => Ok(V::Small(s.len() as i64)),
         ("ord", [V::Str(s)]) => match (s.chars().next(), s.chars().nth(1)) {
             (Some(c), None) => Ok(V::Small(c as i64)),
-            _ => Err("TypeError: ord() expected a character".into()),
+            _ => Err(Kind::TypeError.error("ord() expected a character")),
         },
         ("len", [V::Tuple(items)]) => Ok(V::Int(items.len().into())),
         ("len", [V::Str(s)]) => Ok(V::Int(s.chars().count().into())),
         ("range", _) => {
-            let nums = args
-                .iter()
-                .map(|a| match a {
-                    V::Small(n) => Ok(*n),
-                    V::Int(n) => i64::try_from(n).map_err(|_| "OverflowError: range argument"),
-                    _ => Err("TypeError: expected integer"),
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let nums =
+                args.iter()
+                    .map(|a| match a {
+                        V::Small(n) => Ok(*n),
+                        V::Int(n) => i64::try_from(n)
+                            .map_err(|_| Kind::OverflowError.error("range argument")),
+                        _ => Err(Kind::TypeError.error("expected integer")),
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
             match nums[..] {
                 [end] => Ok(V::Range(0, end, 1)),
                 [a, b] => Ok(V::Range(a, b, 1)),
-                [_, _, 0] => Err("ValueError: range() arg 3 must not be zero".into()),
+                [_, _, 0] => Err(Kind::ValueError.error("range() arg 3 must not be zero")),
                 [a, b, s] => Ok(V::Range(a, b, s)),
-                _ => Err("TypeError: range arguments".into()),
+                _ => Err(Kind::TypeError.error("range arguments")),
             }
         }
-        _ => Err(format!("TypeError: invalid arguments to {name}")),
+        _ => Err(Kind::TypeError.error(format!("invalid arguments to {name}"))),
     }
 }
 struct Frame<'a> {
@@ -440,9 +529,23 @@ impl<'a> Frame<'a> {
         }
     }
     fn pop(&mut self) -> Result<V<'a>> {
-        self.stack
-            .pop()
-            .ok_or_else(|| "SystemError: stack underflow".into())
+        self.stack.pop().ok_or(Fault::System("stack underflow"))
+    }
+
+    fn handle(&mut self, exception: &Exception) -> bool {
+        // pc already points past the instruction that failed, including a Call
+        // in a suspended parent. The innermost protected range wins.
+        for ins in self.code[..self.pc].iter().rev() {
+            if let I::Try { end, depth } = ins
+                && self.pc <= *end
+            {
+                self.stack.truncate(*depth);
+                self.stack.push(V::Exception(exception.clone()));
+                self.pc = end + 1;
+                return true;
+            }
+        }
+        false
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -455,7 +558,7 @@ pub enum Engine {
 }
 impl std::str::FromStr for Engine {
     type Err = String;
-    fn from_str(name: &str) -> Result<Self> {
+    fn from_str(name: &str) -> std::result::Result<Self, String> {
         match name {
             "vm" => Ok(Self::Vm),
             "adaptive" => Ok(Self::Adaptive),
@@ -480,10 +583,14 @@ pub struct Stats {
     pub jit_bailouts: u64,
     pub jit_ns: u128,
 }
-pub fn execute(code: &Code, output: &mut impl Write) -> Result<()> {
+pub fn execute(code: &Code, output: &mut impl Write) -> std::result::Result<(), String> {
     execute_with_engine(code, output, Engine::default()).map(|_| ())
 }
-pub fn execute_with_engine(code: &Code, output: &mut impl Write, engine: Engine) -> Result<Stats> {
+pub fn execute_with_engine(
+    code: &Code,
+    output: &mut impl Write,
+    engine: Engine,
+) -> std::result::Result<Stats, String> {
     Program::new(code, engine).run(output)
 }
 
@@ -503,448 +610,510 @@ impl<'a> Program<'a> {
             jit: Default::default(),
         }
     }
-    pub fn run(&mut self, output: &mut impl Write) -> Result<Stats> {
-        dispatch(self, output)
+    pub fn run(&mut self, output: &mut impl Write) -> std::result::Result<Stats, String> {
+        dispatch(self, output).map_err(|error| error.to_string())
     }
 }
 
+struct Execution<'a> {
+    stats: Stats,
+    globals: HashMap<&'a str, V<'a>>,
+    callers: Vec<Frame<'a>>,
+    spare: Vec<Frame<'a>>,
+    frame: Frame<'a>,
+}
+
 fn dispatch(program: &mut Program<'_>, output: &mut impl Write) -> Result<Stats> {
-    let code = program.code;
-    let engine = program.engine;
-    let mut stats = Stats::default();
-    let mut globals: HashMap<&str, V> = HashMap::new();
-    let mut callers = Vec::new();
-    let mut spare: Vec<Frame> = Vec::new();
-    let mut frame = Frame::new(code);
+    let mut state = Execution {
+        stats: Stats::default(),
+        globals: HashMap::new(),
+        callers: Vec::new(),
+        spare: Vec::new(),
+        frame: Frame::new(program.code),
+    };
     loop {
-        let ins = frame
-            .code
-            .get(frame.pc)
-            .ok_or("SystemError: invalid instruction pointer")?;
-        frame.pc += 1;
-        let value = match ins {
-            I::Int(s) => V::Int(s.parse().map_err(|_| "ValueError: integer")?),
-            I::Str(s) => V::Str(s.clone()),
-            I::Bool(b) => V::Bool(*b),
-            I::None => V::None,
-            I::Small(n) => V::Small(*n),
-            I::Float(x) => V::Float(*x),
-            I::ImportModule(name) => V::Module(name),
-            I::Slice => V::Slice,
-            I::Copy => frame
-                .stack
-                .last()
-                .ok_or("SystemError: missing operand")?
-                .clone(),
-            I::CopyIndex => {
-                let [.., object, index] = frame.stack.as_slice() else {
-                    return Err("SystemError: missing operands".into());
-                };
-                sequence::get(object.clone(), index.clone())?
-            }
-            I::StoreAugmented | I::SetIndex => {
-                let (obj, idx, val) = if matches!(ins, I::StoreAugmented) {
-                    let value = frame.pop()?;
-                    let index = frame.pop()?;
-                    (frame.pop()?, index, value)
-                } else {
-                    let index = frame.pop()?;
-                    (frame.pop()?, index, frame.pop()?)
-                };
-                sequence::set(obj, idx, val)?;
-                continue;
-            }
-            I::Unary(op) => {
-                let x = frame.pop()?;
-                match (op, x) {
-                    (Unary::Not, x) => V::Bool(!x.truth()),
-                    (Unary::Neg, V::Float(x)) => V::Float(-x),
-                    (Unary::Neg, x) => binary(V::Small(0), Op::Sub, x)?,
-                    (Unary::Pos, x @ (V::Float(_) | V::Int(_) | V::Small(_))) => x,
-                    (Unary::Pos, V::Bool(x)) => V::Small(i64::from(x)),
-                    (Unary::Invert, x @ (V::Small(_) | V::Int(_) | V::Bool(_))) => {
-                        V::Int(!numeric::integer(&x)?)
-                    }
-                    _ => return Err("TypeError: invalid unary operand".into()),
-                }
-            }
-            I::CompareNext(op, target) => {
-                let right = frame.pop()?;
-                let result = binary(frame.pop()?, *op, right.clone())?;
-                if result.truth() {
-                    right
-                } else {
-                    frame.pc = *target;
-                    result
-                }
-            }
-            I::List(count) => {
-                let start = frame
-                    .stack
-                    .len()
-                    .checked_sub(*count)
-                    .ok_or("SystemError: missing items")?;
-                V::List(List::new(
-                    frame
-                        .stack
-                        .drain(start..)
-                        .map(|v| v.scalar())
-                        .collect::<Result<_>>()?,
-                ))
-            }
-            I::Unpack(count) => {
-                let values = match frame.pop()? {
-                    V::Tuple(t) => t.to_vec(),
-                    x => sequence::list(x)?
-                        .snapshot()
-                        .into_iter()
-                        .map(V::from_item)
-                        .collect(),
-                };
-                if values.len() != *count {
-                    return Err("ValueError: incorrect number of values to unpack".into());
-                }
-                frame.stack.extend(values.into_iter().rev());
-                continue;
-            }
-            I::Dict(count) => {
-                let d = Dict::default();
-                let start = frame
-                    .stack
-                    .len()
-                    .checked_sub(count.checked_mul(2).ok_or("SystemError: invalid count")?)
-                    .ok_or("SystemError: missing items")?;
-                for pair in frame.stack[start..].as_chunks::<2>().0 {
-                    d.set(pair[0].scalar()?, pair[1].scalar()?)
-                        .map_err(|_| "NotImplementedError: float key")?;
-                }
-                frame.stack.truncate(start);
-                V::Dict(d)
-            }
-            I::Method(name, argc) => {
-                let start = frame
-                    .stack
-                    .len()
-                    .checked_sub(*argc)
-                    .ok_or("SystemError: missing arguments")?;
-                let obj = start
-                    .checked_sub(1)
-                    .ok_or("SystemError: missing receiver")?;
-                let value = match (&frame.stack[obj], name.as_str(), &frame.stack[start..]) {
-                    (V::Module("pyrs"), kind @ ("i64array" | "f64array"), [size]) => {
-                        sequence::array(kind, size)?
-                    }
-                    (V::Module("json"), "loads", [V::Str(text)]) => modules::loads(text)?,
-                    (V::Module("re"), "finditer", [V::Str(pattern), V::Str(text)]) => {
-                        V::Matches(std::rc::Rc::new(std::cell::RefCell::new(
-                            modules::Matches::new(pattern, text)?,
-                        )))
-                    }
-                    (V::Match(text), "group", [] | [V::Small(0)]) => V::Str(text.clone()),
-                    (V::Module("math"), "sqrt", [x]) => {
-                        let x = numeric::number(x)?;
-                        if x < 0.0 {
-                            return Err("ValueError: math domain error".into());
-                        }
-                        V::Float(x.sqrt())
-                    }
-                    (V::List(l), "append", [x]) => {
-                        l.append(x.scalar()?);
-                        V::None
-                    }
-                    (V::Dict(d), "get", [key] | [key, _]) => d
-                        .get(key.scalar()?)
-                        .map_err(|_| "NotImplementedError: float key")?
-                        .map(V::from_item)
-                        .unwrap_or_else(|| frame.stack.get(start + 1).cloned().unwrap_or(V::None)),
-                    (V::Str(s), "replace", [V::Str(old), V::Str(new)]) => {
-                        if new.len() > old.len()
-                            && s.match_indices(old)
-                                .count()
-                                .saturating_mul(new.len() - old.len())
-                                .saturating_add(s.len())
-                                > 64 * 1024 * 1024
-                        {
-                            return Err("MemoryError: string too large".into());
-                        }
-                        V::Str(s.replace(old, new))
-                    }
-                    _ => return Err(format!("NotImplementedError: method {name}")),
-                };
-                frame.stack.truncate(obj);
-                value
-            }
-            I::Index => {
-                let index = frame.pop()?;
-                sequence::get(frame.pop()?, index)?
-            }
-            I::Tuple(count) => {
-                let start = frame
-                    .stack
-                    .len()
-                    .checked_sub(*count)
-                    .ok_or("SystemError: missing tuple items")?;
-                V::Tuple(frame.stack.split_off(start).into())
-            }
-            I::Function(argc, slots, body) => V::Function(*argc, *slots, body),
-            I::Local(slot) => {
-                let local = frame
-                    .locals
-                    .get(*slot)
-                    .and_then(Option::as_ref)
-                    .ok_or("UnboundLocalError: local variable referenced before assignment")?;
-                if let V::Small(n) = local {
-                    // Consume only consecutive, successful integer operations.
-                    // On overflow leave PC at the literal for normal BigInt dispatch.
-                    let mut value = V::Small(*n);
-                    while let (V::Small(left), [I::Small(right), I::Binary(op), ..]) =
-                        (&value, &frame.code[frame.pc..])
-                    {
-                        let Some(result) = small_binary(*left, *op, *right) else {
-                            break;
-                        };
-                        frame.pc += 2;
-                        value = result;
-                    }
-                    match frame.code.get(frame.pc) {
-                        Some(I::JumpFalse(target)) => {
-                            frame.pc = if value.truth() { frame.pc + 1 } else { *target };
-                            continue;
-                        }
-                        Some(I::SetLocal(dest)) => {
-                            *frame
-                                .locals
-                                .get_mut(*dest)
-                                .ok_or("SystemError: invalid local")? = Some(value);
-                            frame.pc += 1;
-                            continue;
-                        }
-                        _ => value,
-                    }
-                } else {
-                    local.clone()
-                }
-            }
-            I::SetLocal(slot) => {
-                let v = frame.pop()?;
-                *frame
-                    .locals
-                    .get_mut(*slot)
-                    .ok_or("SystemError: invalid local")? = Some(v);
-                continue;
-            }
-            I::Store(n) => {
-                globals.insert(n.as_str(), frame.pop()?);
-                continue;
-            }
-            I::Load(n) => {
-                if let Some(v) = globals.get(n.as_str()) {
-                    v.clone()
-                } else {
-                    match n.as_str() {
-                        "print" => V::Builtin("print"),
-                        "range" => V::Builtin("range"),
-                        "len" => V::Builtin("len"),
-                        "ord" => V::Builtin("ord"),
-                        "list" => V::Builtin("list"),
-                        "int" => V::Builtin("int"),
-                        "float" => V::Builtin("float"),
-                        _ => return Err(format!("NameError: name '{n}' is not defined")),
-                    }
-                }
-            }
-            I::Pop => {
-                frame.pop()?;
-                continue;
-            }
-            I::Binary(op) => {
-                if let [.., V::Float(a), V::Float(b)] = frame.stack.as_slice()
-                    && matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div)
-                {
-                    let result = numeric::float_op(*a, *op, *b)?;
-                    frame.stack.pop();
-                    *frame
-                        .stack
-                        .last_mut()
-                        .ok_or("SystemError: missing operand")? = result;
-                    continue;
-                }
-                // Keep the result in the left operand slot without moving two owned values.
-                if let [.., V::Small(a), V::Small(b)] = frame.stack.as_slice()
-                    && let Some(result) = small_binary(*a, *op, *b)
-                {
-                    frame.stack.pop();
-                    *frame
-                        .stack
-                        .last_mut()
-                        .ok_or("SystemError: missing operand")? = result;
-                    continue;
-                }
-                let b = frame.pop()?;
-                binary(frame.pop()?, *op, b)?
-            }
-            I::Jump(pc) => {
-                #[cfg(feature = "cranelift")]
-                if engine == Engine::Cranelift
-                    && *pc < frame.pc
-                    && !frame.locals.is_empty()
-                    && program.jit.try_loop(
-                        frame.code,
-                        *pc,
-                        frame.pc - 1,
-                        &mut frame.locals,
-                        &mut frame.stack,
-                        &mut stats,
-                    )
-                {
-                    // The single native exit is the instruction after the backedge.
-                    continue;
-                }
-                frame.pc =
-                    if engine == Engine::Adaptive && *pc < frame.pc && !frame.locals.is_empty() {
-                        frame
-                            .adaptive
-                            .backedge(frame.code, *pc, &mut frame.locals, &mut stats)
-                    } else {
-                        *pc
+        match state.run(program, output) {
+            Ok(()) => return Ok(state.stats),
+            Err(Fault::Python(exception)) => {
+                while !state.frame.handle(&exception) {
+                    let Some(parent) = state.callers.pop() else {
+                        return Err(Fault::Python(exception));
                     };
-                continue;
+                    state.frame = parent;
+                }
             }
-            I::JumpTrue(pc) => {
-                if frame.pop()?.truth() {
-                    frame.pc = *pc
+            Err(other) => return Err(other),
+        }
+    }
+}
+
+impl<'a> Execution<'a> {
+    fn run(&mut self, program: &mut Program<'a>, output: &mut impl Write) -> Result<()> {
+        let engine = program.engine;
+        let Self {
+            stats,
+            globals,
+            callers,
+            spare,
+            frame,
+        } = self;
+        loop {
+            let ins = frame
+                .code
+                .get(frame.pc)
+                .ok_or(Fault::System("invalid instruction pointer"))?;
+            frame.pc += 1;
+            let value = match ins {
+                I::Try { .. } => continue,
+                I::MatchException => {
+                    let V::ExceptionType(kind) = frame.pop()? else {
+                        return Err(Kind::TypeError.error("expected an exception class"));
+                    };
+                    let Some(V::Exception(exception)) = frame.stack.last() else {
+                        return Err(Fault::System("missing exception"));
+                    };
+                    V::Bool(exception.kind.matches(kind))
                 }
-                continue;
-            }
-            I::JumpFalse(pc) => {
-                if !frame.pop()?.truth() {
-                    frame.pc = *pc
+                I::Raise => {
+                    return Err(match frame.pop()? {
+                        V::Exception(exception) => Fault::Python(exception),
+                        V::ExceptionType(kind) => kind.error(""),
+                        _ => Kind::TypeError.error("exceptions must derive from BaseException"),
+                    });
                 }
-                continue;
-            }
-            I::Iter => {
-                if matches!(frame.stack.last(), Some(V::Matches(_))) {
-                    continue;
+                I::Int(s) => V::Int(s.parse().map_err(|_| Kind::ValueError.error("integer"))?),
+                I::Str(s) => V::Str(s.clone()),
+                I::Bool(b) => V::Bool(*b),
+                I::None => V::None,
+                I::Small(n) => V::Small(*n),
+                I::Float(x) => V::Float(*x),
+                I::ImportModule(name) => V::Module(name),
+                I::ImportFrom(module, name) => V::Export(modules::Export::lookup(module, name)?),
+                I::Slice => {
+                    let step = frame.pop()?;
+                    let stop = frame.pop()?;
+                    V::Slice(Box::new([frame.pop()?, stop, step]))
                 }
-                if let Some(V::List(l)) = frame.stack.last_mut() {
-                    let iter = V::ListIter(l.clone(), 0);
-                    frame.pop()?;
-                    frame.stack.push(iter);
-                    continue;
-                }
-                if matches!(frame.stack.last(), Some(V::Str(_)))
-                    && let V::Str(s) = frame.pop()?
-                {
-                    frame.stack.push(V::Chars(s, 0));
-                    continue;
-                }
-                if !matches!(frame.stack.last(), Some(V::Range(..))) {
-                    return Err("NotImplementedError: iterable".into());
-                }
-                continue;
-            }
-            I::Next(end) => {
-                if let Some(V::Matches(matches)) = frame.stack.last_mut() {
-                    let item = matches.borrow_mut().next()?;
-                    if let Some(item) = item {
-                        frame.stack.push(item)
-                    } else {
-                        frame.stack.pop();
-                        frame.pc = *end
-                    }
-                    continue;
-                }
-                if let Some(V::ListIter(l, pos)) = frame.stack.last_mut() {
-                    if let Some(item) = l.get(*pos) {
-                        *pos += 1;
-                        frame.stack.push(V::from_item(item))
-                    } else {
-                        frame.stack.pop();
-                        frame.pc = *end
-                    }
-                    continue;
-                }
-                if let Some(V::Chars(s, pos)) = frame.stack.last_mut() {
-                    if let Some(ch) = s[*pos..].chars().next() {
-                        *pos += ch.len_utf8();
-                        frame.stack.push(V::Char(ch));
-                    } else {
-                        frame.stack.pop();
-                        frame.pc = *end
-                    }
-                    continue;
-                }
-                let range = frame.pop()?;
-                if !range.truth() {
-                    frame.pc = *end;
-                    continue;
-                }
-                let V::Range(a, b, s) = range else {
-                    return Err("SystemError: invalid iterator".into());
-                };
-                frame
+                I::Copy => frame
                     .stack
-                    .push(V::Range(a.checked_add(s).unwrap_or(b), b, s));
-                V::Small(a)
-            }
-            I::Call(argc) => {
-                let start = frame
-                    .stack
-                    .len()
-                    .checked_sub(*argc)
-                    .ok_or("SystemError: missing arguments")?;
-                let callee = start
-                    .checked_sub(1)
-                    .ok_or("SystemError: missing callable")?;
-                match frame.stack[callee] {
-                    V::Builtin(name) => {
-                        let result = builtin(name, &frame.stack[start..], output)?;
-                        frame.stack.truncate(callee);
+                    .last()
+                    .ok_or(Fault::System("missing operand"))?
+                    .clone(),
+                I::CopyIndex => {
+                    let [.., object, index] = frame.stack.as_slice() else {
+                        return Err(Fault::System("missing operands"));
+                    };
+                    sequence::get(object.clone(), index.clone())?
+                }
+                I::StoreAugmented | I::SetIndex => {
+                    let (obj, idx, val) = if matches!(ins, I::StoreAugmented) {
+                        let value = frame.pop()?;
+                        let index = frame.pop()?;
+                        (frame.pop()?, index, value)
+                    } else {
+                        let index = frame.pop()?;
+                        (frame.pop()?, index, frame.pop()?)
+                    };
+                    sequence::set(obj, idx, val)?;
+                    continue;
+                }
+                I::Unary(op) => {
+                    let x = frame.pop()?;
+                    match (op, x) {
+                        (Unary::Not, x) => V::Bool(!x.truth()),
+                        (Unary::Neg, V::Float(x)) => V::Float(-x),
+                        (Unary::Neg, x) => binary(V::Small(0), Op::Sub, x)?,
+                        (Unary::Pos, x @ (V::Float(_) | V::Int(_) | V::Small(_))) => x,
+                        (Unary::Pos, V::Bool(x)) => V::Small(i64::from(x)),
+                        (Unary::Invert, x @ (V::Small(_) | V::Int(_) | V::Bool(_))) => {
+                            V::Int(!numeric::integer(&x)?)
+                        }
+                        _ => return Err(Kind::TypeError.error("invalid unary operand")),
+                    }
+                }
+                I::CompareNext(op, target) => {
+                    let right = frame.pop()?;
+                    let result = binary(frame.pop()?, *op, right.clone())?;
+                    if result.truth() {
+                        right
+                    } else {
+                        frame.pc = *target;
                         result
                     }
-                    V::Function(arity, slots, body) => {
-                        if callers.len() >= 990 {
-                            return Err("RecursionError: maximum recursion depth exceeded".into());
+                }
+                I::List(count) => {
+                    let start = frame
+                        .stack
+                        .len()
+                        .checked_sub(*count)
+                        .ok_or(Fault::System("missing items"))?;
+                    V::List(List::new(
+                        frame
+                            .stack
+                            .drain(start..)
+                            .map(|v| v.scalar())
+                            .collect::<Result<_>>()?,
+                    ))
+                }
+                I::Unpack(count) => {
+                    let values = match frame.pop()? {
+                        V::Tuple(t) => t.to_vec(),
+                        x => sequence::list(x)?
+                            .snapshot()
+                            .into_iter()
+                            .map(V::from_item)
+                            .collect(),
+                    };
+                    if values.len() != *count {
+                        return Err(Kind::ValueError.error("incorrect number of values to unpack"));
+                    }
+                    frame.stack.extend(values.into_iter().rev());
+                    continue;
+                }
+                I::Set(count) => {
+                    let set = Set::default();
+                    let start = frame
+                        .stack
+                        .len()
+                        .checked_sub(*count)
+                        .ok_or(Fault::System("missing items"))?;
+                    for item in frame.stack.drain(start..) {
+                        set.add(item.key()?)
+                            .map_err(|_| Fault::Unsupported("NaN key".into()))?;
+                    }
+                    V::Set(set)
+                }
+                I::Dict(count) => {
+                    let d = Dict::default();
+                    let start = frame
+                        .stack
+                        .len()
+                        .checked_sub(count.checked_mul(2).ok_or(Fault::System("invalid count"))?)
+                        .ok_or(Fault::System("missing items"))?;
+                    for pair in frame.stack[start..].as_chunks::<2>().0 {
+                        d.set(pair[0].key()?, pair[1].scalar()?)
+                            .map_err(|_| Fault::Unsupported("NaN key".into()))?;
+                    }
+                    frame.stack.truncate(start);
+                    V::Dict(d)
+                }
+                I::Method(name, argc) => {
+                    let start = frame
+                        .stack
+                        .len()
+                        .checked_sub(*argc)
+                        .ok_or(Fault::System("missing arguments"))?;
+                    let obj = start
+                        .checked_sub(1)
+                        .ok_or(Fault::System("missing receiver"))?;
+                    let value = match (&frame.stack[obj], name.as_str(), &frame.stack[start..]) {
+                        (V::Module(module), name, args) => {
+                            modules::Export::lookup(module, name)?.call(args)?
                         }
-                        if *argc != arity {
-                            return Err("TypeError: wrong argument count".into());
+                        (V::Match(text), "group", [] | [V::Small(0)]) => V::Str(text.clone()),
+                        (V::List(l), "append", [x]) => {
+                            l.append(x.scalar()?);
+                            V::None
                         }
-                        let mut next = if let Some(reused) = spare.pop() {
-                            stats.frames_reused += 1;
-                            reused
-                        } else {
-                            Frame::new(body)
-                        };
-                        next.code = body;
-                        next.pc = 0;
-                        next.locals.reserve(slots);
-                        next.locals.extend(frame.stack.drain(start..).map(Some));
+                        (V::Set(s), "add", [x]) => {
+                            s.add(x.key()?)
+                                .map_err(|_| Fault::Unsupported("NaN key".into()))?;
+                            V::None
+                        }
+                        (V::Dict(d), "keys", []) => V::DictView(d.clone(), sequence::View::Keys),
+                        (V::Dict(d), "values", []) => {
+                            V::DictView(d.clone(), sequence::View::Values)
+                        }
+                        (V::Dict(d), "items", []) => V::DictView(d.clone(), sequence::View::Items),
+                        (V::Dict(d), "get", [key] | [key, _]) => d
+                            .get(key.key()?)
+                            .map_err(|_| Fault::Unsupported("NaN key".into()))?
+                            .map(V::from_item)
+                            .unwrap_or_else(|| {
+                                frame.stack.get(start + 1).cloned().unwrap_or(V::None)
+                            }),
+                        (V::Str(s), "replace", [V::Str(old), V::Str(new)]) => {
+                            if new.len() > old.len()
+                                && s.match_indices(old)
+                                    .count()
+                                    .saturating_mul(new.len() - old.len())
+                                    .saturating_add(s.len())
+                                    > 64 * 1024 * 1024
+                            {
+                                return Err(Kind::MemoryError.error("string too large"));
+                            }
+                            V::Str(s.replace(old, new))
+                        }
+                        _ => return Err(Fault::Unsupported(format!("method {name}"))),
+                    };
+                    frame.stack.truncate(obj);
+                    value
+                }
+                I::Index => {
+                    let index = frame.pop()?;
+                    sequence::get(frame.pop()?, index)?
+                }
+                I::Tuple(count) => {
+                    let start = frame
+                        .stack
+                        .len()
+                        .checked_sub(*count)
+                        .ok_or(Fault::System("missing tuple items"))?;
+                    V::Tuple(frame.stack.split_off(start).into())
+                }
+                I::Function(argc, slots, body) => V::Function(*argc, *slots, body),
+                I::Local(slot) => {
+                    let local = frame
+                        .locals
+                        .get(*slot)
+                        .and_then(Option::as_ref)
+                        .ok_or_else(|| {
+                            Kind::UnboundLocalError
+                                .error("local variable referenced before assignment")
+                        })?;
+                    if let V::Small(n) = local {
+                        // Consume only consecutive, successful integer operations.
+                        // On overflow leave PC at the literal for normal BigInt dispatch.
+                        let mut value = V::Small(*n);
+                        while let (V::Small(left), [I::Small(right), I::Binary(op), ..]) =
+                            (&value, &frame.code[frame.pc..])
+                        {
+                            let Some(result) = small_binary(*left, *op, *right) else {
+                                break;
+                            };
+                            frame.pc += 2;
+                            value = result;
+                        }
+                        match frame.code.get(frame.pc) {
+                            Some(I::JumpFalse(target)) => {
+                                frame.pc = if value.truth() { frame.pc + 1 } else { *target };
+                                continue;
+                            }
+                            Some(I::SetLocal(dest)) => {
+                                *frame
+                                    .locals
+                                    .get_mut(*dest)
+                                    .ok_or(Fault::System("invalid local"))? = Some(value);
+                                frame.pc += 1;
+                                continue;
+                            }
+                            _ => value,
+                        }
+                    } else {
+                        local.clone()
+                    }
+                }
+                I::SetLocal(slot) => {
+                    let v = frame.pop()?;
+                    *frame
+                        .locals
+                        .get_mut(*slot)
+                        .ok_or(Fault::System("invalid local"))? = Some(v);
+                    continue;
+                }
+                I::Store(n) => {
+                    globals.insert(n.as_str(), frame.pop()?);
+                    continue;
+                }
+                I::Load(n) => {
+                    if let Some(v) = globals.get(n.as_str()) {
+                        v.clone()
+                    } else {
+                        match n.as_str() {
+                            "print" => V::Builtin("print"),
+                            "range" => V::Builtin("range"),
+                            "len" => V::Builtin("len"),
+                            "ord" => V::Builtin("ord"),
+                            "list" => V::Builtin("list"),
+                            "iter" => V::Builtin("iter"),
+                            "next" => V::Builtin("next"),
+                            "dict" => V::Builtin("dict"),
+                            "set" => V::Builtin("set"),
+                            "int" => V::Builtin("int"),
+                            "float" => V::Builtin("float"),
+                            _ => V::ExceptionType(Kind::builtin(n).ok_or_else(|| {
+                                Kind::NameError.error(format!("name '{n}' is not defined"))
+                            })?),
+                        }
+                    }
+                }
+                I::Pop => {
+                    frame.pop()?;
+                    continue;
+                }
+                I::Binary(op) => {
+                    if let [.., V::Float(a), V::Float(b)] = frame.stack.as_slice()
+                        && matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div)
+                    {
+                        let result = numeric::float_op(*a, *op, *b)?;
                         frame.stack.pop();
-                        next.locals.resize(slots, None);
-                        callers.push(frame);
-                        frame = next;
+                        *frame
+                            .stack
+                            .last_mut()
+                            .ok_or(Fault::System("missing operand"))? = result;
                         continue;
                     }
-                    _ => return Err("TypeError: object is not callable".into()),
+                    // Keep the result in the left operand slot without moving two owned values.
+                    if let [.., V::Small(a), V::Small(b)] = frame.stack.as_slice()
+                        && let Some(result) = small_binary(*a, *op, *b)
+                    {
+                        frame.stack.pop();
+                        *frame
+                            .stack
+                            .last_mut()
+                            .ok_or(Fault::System("missing operand"))? = result;
+                        continue;
+                    }
+                    let b = frame.pop()?;
+                    binary(frame.pop()?, *op, b)?
                 }
-            }
-            I::Return => {
-                let result = frame.pop()?;
-                let Some(parent) = callers.pop() else {
-                    return Ok(stats);
-                };
-                // Keep only empty buffers. A return inside a for loop can
-                // leave live iterators on the stack.
-                if spare.len() < 64 && frame.stack.capacity() + frame.locals.capacity() <= 1024 {
-                    frame.stack.clear();
-                    frame.locals.clear();
-                    frame.adaptive = Default::default();
-                    spare.push(frame);
+                I::Jump(pc) => {
+                    #[cfg(feature = "cranelift")]
+                    if engine == Engine::Cranelift
+                        && *pc < frame.pc
+                        && !frame.locals.is_empty()
+                        && program.jit.try_loop(
+                            frame.code,
+                            *pc,
+                            frame.pc - 1,
+                            &mut frame.locals,
+                            &mut frame.stack,
+                            stats,
+                        )
+                    {
+                        // The single native exit is the instruction after the backedge.
+                        continue;
+                    }
+                    frame.pc =
+                        if engine == Engine::Adaptive && *pc < frame.pc && !frame.locals.is_empty()
+                        {
+                            frame
+                                .adaptive
+                                .backedge(frame.code, *pc, &mut frame.locals, stats)
+                        } else {
+                            *pc
+                        };
+                    continue;
                 }
-                frame = parent;
-                result
-            }
-        };
-        frame.stack.push(value);
+                I::JumpTrue(pc) => {
+                    if frame.pop()?.truth() {
+                        frame.pc = *pc
+                    }
+                    continue;
+                }
+                I::JumpFalse(pc) => {
+                    if !frame.pop()?.truth() {
+                        frame.pc = *pc
+                    }
+                    continue;
+                }
+                I::Iter => match frame.pop()? {
+                    range @ V::Range(..) => range,
+                    other => sequence::iterator(other)?,
+                },
+                I::Next(end) => {
+                    if let Some(iter @ (V::Iter(_) | V::Matches(_))) = frame.stack.last() {
+                        if let Some(item) = sequence::next(iter)? {
+                            frame.stack.push(item);
+                        } else {
+                            frame.stack.pop();
+                            frame.pc = *end
+                        }
+                        continue;
+                    }
+                    let range = frame.pop()?;
+                    if !range.truth() {
+                        frame.pc = *end;
+                        continue;
+                    }
+                    let V::Range(a, b, s) = range else {
+                        return Err(Fault::System("invalid iterator"));
+                    };
+                    frame
+                        .stack
+                        .push(V::Range(a.checked_add(s).unwrap_or(b), b, s));
+                    V::Small(a)
+                }
+                I::Call(argc) => {
+                    let start = frame
+                        .stack
+                        .len()
+                        .checked_sub(*argc)
+                        .ok_or(Fault::System("missing arguments"))?;
+                    let callee = start
+                        .checked_sub(1)
+                        .ok_or(Fault::System("missing callable"))?;
+                    match frame.stack[callee] {
+                        V::Export(function) => {
+                            let result = function.call(&frame.stack[start..])?;
+                            frame.stack.truncate(callee);
+                            result
+                        }
+                        V::ExceptionType(kind) => {
+                            let message = match &frame.stack[start..] {
+                                [] => String::new(),
+                                [arg] => arg.display()?,
+                                _ => {
+                                    return Err(Fault::Unsupported(
+                                        "multi-argument exception".into(),
+                                    ));
+                                }
+                            };
+                            frame.stack.truncate(callee);
+                            V::Exception(Exception { kind, message })
+                        }
+                        V::Builtin(name) => {
+                            let result = builtin(name, &frame.stack[start..], output)?;
+                            frame.stack.truncate(callee);
+                            result
+                        }
+                        V::Function(arity, slots, body) => {
+                            if callers.len() >= 990 {
+                                return Err(
+                                    Kind::RecursionError.error("maximum recursion depth exceeded")
+                                );
+                            }
+                            if *argc != arity {
+                                return Err(Kind::TypeError.error("wrong argument count"));
+                            }
+                            let mut next = if let Some(reused) = spare.pop() {
+                                stats.frames_reused += 1;
+                                reused
+                            } else {
+                                Frame::new(body)
+                            };
+                            next.code = body;
+                            next.pc = 0;
+                            next.locals.reserve(slots);
+                            next.locals.extend(frame.stack.drain(start..).map(Some));
+                            frame.stack.pop();
+                            next.locals.resize(slots, None);
+                            callers.push(std::mem::replace(frame, next));
+                            continue;
+                        }
+                        _ => return Err(Kind::TypeError.error("object is not callable")),
+                    }
+                }
+                I::Return => {
+                    let result = frame.pop()?;
+                    let Some(parent) = callers.pop() else {
+                        return Ok(());
+                    };
+                    // Keep only empty buffers. A return inside a for loop can
+                    // leave live iterators on the stack.
+                    if spare.len() < 64 && frame.stack.capacity() + frame.locals.capacity() <= 1024
+                    {
+                        frame.stack.clear();
+                        frame.locals.clear();
+                        frame.adaptive = Default::default();
+                        spare.push(std::mem::replace(frame, parent));
+                    } else {
+                        *frame = parent;
+                    }
+                    result
+                }
+            };
+            frame.stack.push(value);
+        }
     }
 }

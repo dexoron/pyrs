@@ -27,10 +27,19 @@ def verify(folder):
     report = (folder / "report.md").read_text()
     groups = set()
     passed = 0
+    if "reference" in env:
+        require(
+            env["reference"]["outputs"] == {k: v["expected"] for k, v in env["cases"].items()},
+            "reference mismatch",
+        )
     for data, csvrow in zip(rows, table, strict=True):
         pair = data["key"], data["test"]
         require(pair not in pairs and pair[1] in env["cases"], pair)
         pairs.add(pair)
+        if "reference" in env and data["key"].startswith("pyrs") and data["key"] != "pyrs-aot":
+            require(isinstance(data.get("compatible"), bool), pair)
+            if data["status"] in ("ok", "fallback"):
+                require(data["compatible"], pair)
         groups.update(data["groups"])
         for key, text in csvrow.items():
             value = data.get(key)

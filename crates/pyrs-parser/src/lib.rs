@@ -66,7 +66,7 @@ fn rename_expr(e: &mut E, from: &str, to: &str) {
             r(a);
             rest.iter_mut().for_each(|(_, e)| r(e))
         }
-        E::Tuple(v) | E::List(v) => v.iter_mut().for_each(r),
+        E::Tuple(v) | E::List(v) | E::Set(v) => v.iter_mut().for_each(r),
         E::Dict(items) => items.iter_mut().for_each(|(k, v)| {
             r(k);
             r(v)
@@ -421,7 +421,8 @@ impl Ctx {
             Expr::List(l) => E::List(self.exprs(&l.elts)?),
             Expr::Tuple(t) => E::Tuple(self.exprs(&t.elts)?),
             Expr::Named(_) => return unsupported("assignment expression"),
-            Expr::Set(_) | Expr::SetComp(_) => return unsupported("set"),
+            Expr::Set(s) => E::Set(self.exprs(&s.elts)?),
+            Expr::SetComp(_) => return unsupported("set comprehension"),
             Expr::Generator(_) => return unsupported("generator expression in this position"),
             Expr::Await(_) | Expr::Yield(_) | Expr::YieldFrom(_) => {
                 return unsupported("generators and coroutines");

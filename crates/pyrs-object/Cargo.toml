@@ -7,3 +7,5 @@ license = "MPL-2.0"
 
 [dependencies]
 num-bigint.workspace = true
+indexmap = "2"
+num-traits = "0.2"

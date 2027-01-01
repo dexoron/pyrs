@@ -41,6 +41,7 @@ FIELDS = [
     "mode",
     "test",
     "status",
+    "compatible",
     "cold_ms",
     "median_ms",
     "stdev_ms",
@@ -650,6 +651,23 @@ def render(folder: Path):
         "| Реализация | Режим | " + " | ".join(names) + " |",
         "|---|---|" + "---:|" * len(names),
     ]
+    if "reference" in meta and any("compatible" in r for r in rows):
+        reference = meta["reference"]
+        section = [
+            "## Совместимость с CPython " + reference["version"],
+            "",
+            "Проверка результата на выбранных входах до замеров. Успешный возврат из JIT в VM учитывается в совместимости.",
+            "",
+            "| Вариант py.rs | Совпало | Доля | В рейтингах по тестам |",
+            "|---|---:|---:|---:|",
+        ]
+        for key in dict.fromkeys(r["key"] for r in rows if "compatible" in r):
+            series = [r for r in rows if r["key"] == key]
+            matched = sum(r["compatible"] for r in series)
+            ranked = sum(r["status"] == "ok" for r in series)
+            section.append(f"| {key} | {matched}/{len(series)} | {matched / len(series):.1%} | {ranked} |")
+        position = lines.index("## Время запроса, мс")
+        lines[position:position] = [*section, ""]
     if python_rows and native_rows:
         position = lines.index("## Время запроса, мс")
         lines[position:position] = [
