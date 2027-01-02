@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-pub use pyrs_ast::{Op, Unary};
+pub use pyrs_ast::{Op, Span, Unary};
+
+#[derive(Debug, Clone)]
+pub enum Binding {
+    Global(String),
+    Local(usize),
+}
 #[derive(Debug, Clone)]
 pub struct Function {
     pub params: Vec<String>,
@@ -43,20 +49,121 @@ pub enum Instruction {
     Call(usize),
     CallKeywords(usize, Vec<String>),
     Return,
-    /// Protected instructions end before the jump at end. Handlers start at end + 1.
-    Try {
+    Try(usize),
+    Finally {
+        start: usize,
         end: usize,
-        depth: usize,
     },
+    EnterHandler {
+        end: usize,
+        binding: Option<Binding>,
+    },
+    Leave {
+        target: usize,
+        pop_iterator: bool,
+    },
+    EndFinally,
     MatchException,
     Raise,
+    RaiseFrom,
+    Reraise,
+    Propagate,
     Function(Function),
     Jump(usize),
     JumpFalse(usize),
     Iter,
     Next(usize),
 }
-pub type Code = Vec<Instruction>;
+/// Source locations are outside the instruction stream so loop offsets stay stable.
+#[derive(Debug, Clone)]
+pub struct Code {
+    pub name: String,
+    instructions: Vec<Instruction>,
+    locations: Vec<(usize, Span)>,
+    locals: Vec<String>,
+}
+
+impl Code {
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            instructions: Vec::new(),
+            locations: Vec::new(),
+            locals: Vec::new(),
+        }
+    }
+
+    pub fn set_locals(&mut self, names: Vec<String>) {
+        self.locals = names;
+    }
+
+    pub fn local_name(&self, slot: usize) -> Option<&str> {
+        self.locals.get(slot).map(String::as_str)
+    }
+
+    pub fn locate(&mut self, pc: usize, span: Span) {
+        if let Some((last, previous)) = self.locations.last_mut() {
+            if *last == pc {
+                *previous = span;
+                return;
+            }
+            if *previous == span {
+                return;
+            }
+        }
+        self.locations.push((pc, span));
+    }
+
+    pub fn location(&self, pc: usize) -> Option<Span> {
+        let i = self.locations.partition_point(|(start, _)| *start <= pc);
+        i.checked_sub(1).map(|index| self.locations[index].1)
+    }
+
+    /// Python 3.14 warns when a transfer exits a finally suite.
+    pub fn finally_warnings(&self) -> Vec<(usize, &'static str)> {
+        let mut warnings = Vec::new();
+        let mut suites = Vec::new();
+        for (pc, ins) in self.instructions.iter().enumerate() {
+            suites.retain(|range: &std::ops::Range<usize>| pc < range.end);
+            let keyword = match ins {
+                Instruction::Function(f) => {
+                    warnings.extend(f.body.finally_warnings());
+                    continue;
+                }
+                Instruction::Finally { start, end } => {
+                    suites.push(*start..*end);
+                    continue;
+                }
+                Instruction::Return if suites.iter().any(|range| range.contains(&pc)) => "return",
+                Instruction::Leave { target, .. }
+                    if suites
+                        .iter()
+                        .any(|range| range.contains(&pc) && !range.contains(target)) =>
+                {
+                    if *target < pc { "continue" } else { "break" }
+                }
+                _ => continue,
+            };
+            if let Some(span) = self.location(pc) {
+                warnings.push((span.line, keyword));
+            }
+        }
+        warnings
+    }
+}
+
+impl std::ops::Deref for Code {
+    type Target = Vec<Instruction>;
+    fn deref(&self) -> &Self::Target {
+        &self.instructions
+    }
+}
+
+impl std::ops::DerefMut for Code {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.instructions
+    }
+}
 
 /// Format jump targets as indices into the current code object.
 pub fn disassemble(code: &[Instruction], out: &mut impl std::io::Write) -> std::io::Result<()> {

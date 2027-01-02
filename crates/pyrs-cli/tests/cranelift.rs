@@ -105,6 +105,15 @@ fn division_error_is_raised_by_the_interpreter() {
 }
 
 #[test]
+fn native_bailout_preserves_handlers_and_runs_cleanup_once() {
+    let stats = run(
+        "def f(n):\n try:\n  while n:\n   n-=1\n   x=100//n\n except ArithmeticError as e: print(e); return n\n finally: print('cleanup')\nprint(f(60))",
+        "division by zero\ncleanup\n0\n",
+    );
+    assert!(stats.jit_bailouts > 0);
+}
+
+#[test]
 fn range_counter_is_independent_of_target_and_uses_vm_for_other_steps() {
     let stats = run(
         "def f(n,step):\n s=0\n for i in range(0,n,step):\n  s+=i*i\n  i=0\n else: s+=1\n return s,i\nprint(f(200,1),f(10,2))",

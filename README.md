@@ -72,11 +72,11 @@ See [measurements and reproduction steps](docs/build-profiles.md) (Russian).
 ## Status
 
 - Implemented for selected cases: integer addition, subtraction, multiplication, nonnegative powers and comparisons, Unicode strings, booleans, None, assignments, if/elif/else, while, for over range, positional functions, recursion, print and string len.
-- Experimental: stack VM, local scope and errors. Range uses signed 64-bit arguments. Power and string repetition have size limits. Diagnostics lack Python tracebacks.
-- Basic exceptions support `raise`, typed or bare `except`, `else` and unwinding across calls. Handler bindings, bare re-raise, `finally` and Python tracebacks are pending.
+- Experimental: stack VM, local scope and errors. Range uses signed 64-bit arguments. Power and string repetition have size limits.
+- Exceptions support `except … as`, tuples of exception classes, bare handlers, `else`, `finally`, re-raising and `raise … from …`. The CLI prints source locations, call frames and chained exceptions. [Exception design](docs/adr/0008-exceptions-ru.md) (Russian).
 - User functions accept positional and named arguments, defaults and `*args`. Defaults are evaluated once per definition. Closures, keyword-only parameters and argument unpacking are pending.
 - Unsupported: general imports, most of the standard library and interactive REPL. Set iteration currently follows insertion order.
-- Planned next: source locations, exception state and module loading.
+- Planned next: module loading, packages and relative imports.
 
 ## Architecture and contributing
 

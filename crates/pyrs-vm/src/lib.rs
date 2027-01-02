@@ -8,8 +8,10 @@ use fault::{Exception, Fault, Kind};
 mod modules;
 mod numeric;
 mod sequence;
+mod unwind;
 use pyrs_bytecode::Unary;
 use pyrs_object::{Array, List};
+use unwind::{Reason, Scope};
 #[cfg(feature = "cranelift")]
 mod jit;
 use num_bigint::BigInt;
@@ -51,6 +53,23 @@ enum Value<'a> {
 }
 use Value as V;
 impl Value<'_> {
+    fn matches_exception(&self, raised: Kind) -> Result<bool> {
+        match self {
+            V::ExceptionType(kind) => Ok(raised.matches(*kind)),
+            V::Tuple(types) => {
+                let mut matched = false;
+                for item in types.iter() {
+                    let V::ExceptionType(kind) = item else {
+                        return Err(Kind::TypeError.error("expected an exception class"));
+                    };
+                    matched |= raised.matches(*kind);
+                }
+                Ok(matched)
+            }
+            _ => Err(Kind::TypeError.error("expected an exception class")),
+        }
+    }
+
     fn key(&self) -> Result<Item> {
         match self {
             V::List(_) | V::Dict(_) | V::Set(_) | V::Slice(_) => {
@@ -143,6 +162,14 @@ impl Value<'_> {
                 out.push(quote);
                 Ok(out)
             }
+            V::Exception(e) => {
+                let argument = if e.message.is_empty() {
+                    String::new()
+                } else {
+                    V::Str(e.message.clone()).repr(active, depth + 1)?
+                };
+                Ok(format!("{:?}({argument})", e.kind))
+            }
             _ => self.format_value(active, depth),
         }
     }
@@ -224,6 +251,7 @@ impl Value<'_> {
             V::Bool(false) => "False".into(),
             V::None => "None".into(),
             V::Exception(e) => e.message.clone(),
+            V::ExceptionType(kind) => format!("<class '{kind:?}'>"),
             V::Str(s) => s.clone(),
             _ => return Err(Fault::Unsupported("object display".into())),
         })
@@ -293,6 +321,8 @@ fn binary<'a>(heap: &mut Heap<'a>, a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> 
             (V::Bool(l), V::Bool(r)) => l == r,
             (V::Tuple(l), V::Tuple(r)) => std::rc::Rc::ptr_eq(l, r),
             (V::Function(l), V::Function(r)) => std::rc::Rc::ptr_eq(l, r),
+            (V::Exception(l), V::Exception(r)) => std::rc::Rc::ptr_eq(&l.data, &r.data),
+            (V::ExceptionType(l), V::ExceptionType(r)) => l == r,
             _ => return Err(Fault::Unsupported("identity comparison".into())),
         };
         return Ok(V::Bool(equal != matches!(op, Op::IsNot)));
@@ -423,7 +453,7 @@ fn binary<'a>(heap: &mut Heap<'a>, a: V<'a>, op: Op, b: V<'a>) -> Result<V<'a>> 
             }
             Op::FloorDiv | Op::Mod => {
                 if b == BigInt::ZERO {
-                    return Err(Kind::ZeroDivisionError.error("integer division or modulo by zero"));
+                    return Err(Kind::ZeroDivisionError.error("division by zero"));
                 }
                 let rem = &a % &b;
                 let adjust = rem != BigInt::ZERO && rem.sign() != b.sign();
@@ -549,6 +579,7 @@ fn builtin<'a>(
 }
 struct Frame<'a> {
     code: &'a Code,
+    blocks: Vec<unwind::Block<'a>>,
     adaptive: adaptive::Adaptive,
     pc: usize,
     stack: Vec<V<'a>>,
@@ -558,6 +589,7 @@ impl<'a> Frame<'a> {
     fn new(code: &'a Code) -> Self {
         Self {
             code,
+            blocks: vec![],
             adaptive: Default::default(),
             pc: 0,
             stack: vec![],
@@ -568,20 +600,13 @@ impl<'a> Frame<'a> {
         self.stack.pop().ok_or(Fault::System("stack underflow"))
     }
 
-    fn handle(&mut self, exception: &Exception) -> bool {
-        // pc already points past the instruction that failed, including a Call
-        // in a suspended parent. The innermost protected range wins.
-        for ins in self.code[..self.pc].iter().rev() {
-            if let I::Try { end, depth } = ins
-                && self.pc <= *end
-            {
-                self.stack.truncate(*depth);
-                self.stack.push(V::Exception(exception.clone()));
-                self.pc = end + 1;
-                return true;
-            }
+    fn record(&self, exception: &mut Exception) {
+        if let Some(span) = self.code.location(self.pc.saturating_sub(1)) {
+            exception.record(fault::TraceFrame {
+                function: self.code.name.clone(),
+                span,
+            });
         }
-        false
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -630,6 +655,18 @@ pub fn execute_with_engine(
     Program::new(code, engine).run(output)
 }
 
+/// Render Python diagnostics with the source available to the CLI.
+pub fn execute_with_source(
+    code: &Code,
+    output: &mut impl Write,
+    engine: Engine,
+    filename: &str,
+    source: &str,
+) -> std::result::Result<Stats, String> {
+    dispatch(&mut Program::new(code, engine), output)
+        .map_err(|error| error.diagnostic(filename, source))
+}
+
 /// Retain machine code between independent runs, never Python objects.
 pub struct Program<'a> {
     code: &'a Code,
@@ -670,17 +707,38 @@ fn dispatch(program: &mut Program<'_>, output: &mut impl Write) -> Result<Stats>
         frame: Frame::new(program.code),
     };
     loop {
-        match state.run(program, output) {
+        let mut exception = match state.run(program, output) {
             Ok(()) => return Ok(state.stats),
-            Err(Fault::Python(exception)) => {
-                while !state.frame.handle(&exception) {
+            Err(Fault::Python(mut exception)) => {
+                if let Some(active) = state
+                    .frame
+                    .active_exception()
+                    .or_else(|| state.callers.iter().rev().find_map(Frame::active_exception))
+                {
+                    exception.set_context(active);
+                }
+                state.frame.record(&mut exception);
+                exception
+            }
+            Err(Fault::Propagate(exception)) => exception,
+            Err(other) => return Err(other),
+        };
+        loop {
+            match state
+                .frame
+                .transfer(Reason::Exception(exception), &mut state.globals)
+            {
+                Ok(_) => break,
+                Err(Fault::Propagate(mut escaping)) => {
                     let Some(parent) = state.callers.pop() else {
-                        return Err(Fault::Python(exception));
+                        return Err(Fault::Python(escaping));
                     };
                     state.frame = parent;
+                    state.frame.record(&mut escaping);
+                    exception = escaping;
                 }
+                Err(other) => return Err(other),
             }
-            Err(other) => return Err(other),
         }
     }
 }
@@ -710,22 +768,68 @@ impl<'a> Execution<'a> {
                 .ok_or(Fault::System("invalid instruction pointer"))?;
             frame.pc += 1;
             let value = match ins {
-                I::Try { .. } => continue,
+                I::Try(end) => {
+                    frame.protect(*end, Scope::Try);
+                    continue;
+                }
+                I::Finally { start, end } => {
+                    frame.protect(*start, Scope::Finally { end: *end });
+                    continue;
+                }
+                I::EnterHandler { end, binding } => {
+                    frame.enter_handler(*end, binding.as_ref(), globals)?;
+                    continue;
+                }
                 I::MatchException => {
-                    let V::ExceptionType(kind) = frame.pop()? else {
-                        return Err(Kind::TypeError.error("expected an exception class"));
-                    };
+                    let kind = frame.pop()?;
                     let Some(V::Exception(exception)) = frame.stack.last() else {
                         return Err(Fault::System("missing exception"));
                     };
-                    V::Bool(exception.kind.matches(kind))
+                    V::Bool(kind.matches_exception(exception.kind)?)
                 }
-                I::Raise => {
-                    return Err(match frame.pop()? {
-                        V::Exception(exception) => Fault::Python(exception),
-                        V::ExceptionType(kind) => kind.error(""),
-                        _ => Kind::TypeError.error("exceptions must derive from BaseException"),
-                    });
+                I::Propagate => {
+                    let V::Exception(exception) = frame.pop()? else {
+                        return Err(Fault::System("missing exception"));
+                    };
+                    return Err(Fault::Propagate(exception));
+                }
+                I::Reraise => {
+                    if let Some(exception) = frame.active_exception() {
+                        return Err(Fault::Propagate(exception.clone()));
+                    }
+                    if let Some(exception) = callers.iter().rev().find_map(Frame::active_exception)
+                    {
+                        return Err(Fault::Python(exception.clone()));
+                    }
+                    return Err(Kind::RuntimeError.error("No active exception to reraise"));
+                }
+                I::Raise | I::RaiseFrom => {
+                    let cause = if matches!(ins, I::RaiseFrom) {
+                        Some(match frame.pop()? {
+                            V::None => None,
+                            V::Exception(exception) => Some(exception),
+                            V::ExceptionType(kind) => Some(Exception::new(kind, String::new())),
+                            _ => {
+                                return Err(Kind::TypeError
+                                    .error("exception causes must derive from BaseException"));
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let mut exception = match frame.pop()? {
+                        V::Exception(exception) => exception,
+                        V::ExceptionType(kind) => Exception::new(kind, String::new()),
+                        _ => {
+                            return Err(
+                                Kind::TypeError.error("exceptions must derive from BaseException")
+                            );
+                        }
+                    };
+                    if let Some(cause) = cause {
+                        exception.set_cause(cause);
+                    }
+                    return Err(Fault::Python(exception));
                 }
                 I::Int(s) => V::Int(s.parse().map_err(|_| Kind::ValueError.error("integer"))?),
                 I::Str(s) => V::Str(s.clone()),
@@ -913,8 +1017,8 @@ impl<'a> Execution<'a> {
                         .get(*slot)
                         .and_then(Option::as_ref)
                         .ok_or_else(|| {
-                            Kind::UnboundLocalError
-                                .error("local variable referenced before assignment")
+                            let name = frame.code.local_name(*slot).unwrap_or("?");
+                            Kind::UnboundLocalError.error(format!("cannot access local variable '{name}' where it is not associated with a value"))
                         })?;
                     if let V::Small(n) = local {
                         // Consume only consecutive, successful integer operations.
@@ -1104,6 +1208,9 @@ impl<'a> Execution<'a> {
                         V::ExceptionType(kind) => {
                             let message = match &frame.stack[start..] {
                                 [] => String::new(),
+                                [arg] if kind == Kind::KeyError => {
+                                    arg.repr(&mut HashSet::new(), 0)?
+                                }
                                 [arg] => arg.display()?,
                                 _ => {
                                     return Err(Fault::Unsupported(
@@ -1112,7 +1219,7 @@ impl<'a> Execution<'a> {
                                 }
                             };
                             frame.stack.truncate(callee);
-                            V::Exception(Exception { kind, message })
+                            V::Exception(Exception::new(kind, message))
                         }
                         V::Builtin(name) => {
                             let result = builtin(heap, name, &frame.stack[start..], output)?;
@@ -1148,8 +1255,22 @@ impl<'a> Execution<'a> {
                         _ => return Err(Kind::TypeError.error("object is not callable")),
                     }
                 }
-                I::Return => {
-                    let result = frame.pop()?;
+                I::Return | I::Leave { .. } | I::EndFinally => {
+                    let reason = match ins {
+                        I::Return => Reason::Return(frame.pop()?),
+                        I::Leave {
+                            target,
+                            pop_iterator,
+                        } => Reason::Jump {
+                            target: *target,
+                            pop_iterator: *pop_iterator,
+                        },
+                        I::EndFinally => frame.resume()?,
+                        _ => unreachable!(),
+                    };
+                    let Some(result) = frame.transfer(reason, globals)? else {
+                        continue;
+                    };
                     let Some(parent) = callers.pop() else {
                         return Ok(());
                     };

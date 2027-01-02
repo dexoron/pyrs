@@ -2,12 +2,13 @@
 //! Adapter from the Ruff syntax tree to the py.rs syntax tree. Every construct
 //! outside the supported subset is rejected with an explicit error.
 use pyrs_ast::{
-    Comprehension as C, Expr as E, FPart, Function, Handler, Op, Stmt as S, Target, Unary,
+    Comprehension as C, Expr as E, FPart, Function, Handler, Op, Span, Stmt as S, Target, Unary,
 };
 use ruff_python_ast::{
     self as ast, BoolOp, CmpOp, ConversionFlag, Expr, InterpolatedStringElement, Number, Operator,
     Stmt, UnaryOp,
 };
+use ruff_text_size::Ranged;
 type Renames = Vec<(String, String)>;
 type Result<T> = std::result::Result<T, String>;
 
@@ -18,6 +19,7 @@ fn unsupported<T>(what: &str) -> Result<T> {
 #[derive(Default)]
 struct Ctx {
     hidden: usize,
+    line_starts: Vec<usize>,
 }
 
 fn operator(op: Operator) -> Result<Op> {
@@ -61,7 +63,7 @@ fn rename_expr(e: &mut E, from: &str, to: &str) {
             r(a);
             r(b)
         }
-        E::Unary(_, a) | E::Attribute(a, _) => r(a),
+        E::Unary(_, a) | E::Attribute(a, _) | E::Located(_, a) => r(a),
         E::Compare(a, rest) => {
             r(a);
             rest.iter_mut().for_each(|(_, e)| r(e))
@@ -146,6 +148,21 @@ fn target_names(t: &Target, out: &mut Vec<String>) {
 }
 
 impl Ctx {
+    fn span(&self, node: &impl Ranged) -> Span {
+        let position = |offset: usize| {
+            let line = self.line_starts.partition_point(|&start| start <= offset);
+            (line, offset - self.line_starts[line - 1])
+        };
+        let (line, column) = position(node.range().start().to_usize());
+        let (end_line, end_column) = position(node.range().end().to_usize());
+        Span {
+            line,
+            column,
+            end_line,
+            end_column,
+        }
+    }
+
     fn exprs(&mut self, v: &[Expr]) -> Result<Vec<E>> {
         v.iter().map(|e| self.expr(e)).collect()
     }
@@ -304,7 +321,7 @@ impl Ctx {
         Ok(E::Call(self.boxed(&c.func)?, args, keywords))
     }
     fn expr(&mut self, e: &Expr) -> Result<E> {
-        Ok(match e {
+        let expr = match e {
             Expr::BoolOp(b) => {
                 let mut values = b.values.iter().rev();
                 let mut acc = self.expr(
@@ -432,6 +449,16 @@ impl Ctx {
             Expr::EllipsisLiteral(_) => return unsupported("Ellipsis"),
             Expr::Starred(_) => return unsupported("starred expression"),
             Expr::IpyEscapeCommand(_) => return Err("SyntaxError: invalid syntax".into()),
+        };
+        Ok(match expr {
+            E::Binary(..)
+            | E::Name(..)
+            | E::Compare(..)
+            | E::Index(..)
+            | E::Call(..)
+            | E::Method(..)
+            | E::Unary(..) => E::Located(self.span(e), Box::new(expr)),
+            _ => expr,
         })
     }
     fn function(&mut self, f: &ast::StmtFunctionDef) -> Result<Function> {
@@ -453,7 +480,15 @@ impl Ctx {
         })
     }
     fn block(&mut self, stmts: &[Stmt], scope: Scope, in_loop: bool) -> Result<Vec<S>> {
-        stmts.iter().map(|s| self.stmt(s, scope, in_loop)).collect()
+        stmts
+            .iter()
+            .map(|s| {
+                Ok(S::Located(
+                    self.span(s),
+                    Box::new(self.stmt(s, scope, in_loop)?),
+                ))
+            })
+            .collect()
     }
     fn stmt(&mut self, s: &Stmt, scope: Scope, in_loop: bool) -> Result<S> {
         Ok(match s {
@@ -540,12 +575,11 @@ impl Ctx {
                     tail,
                 )
             }
-            Stmt::Raise(r) => {
-                if r.cause.is_some() {
-                    return unsupported("exception chaining with 'from'");
-                }
-                S::Raise(r.exc.as_deref().map(|e| self.expr(e)).transpose()?)
-            }
+            Stmt::Raise(r) => match (r.exc.as_deref(), r.cause.as_deref()) {
+                (Some(exc), Some(cause)) => S::RaiseFrom(self.expr(exc)?, self.expr(cause)?),
+                (exc, None) => S::Raise(exc.map(|e| self.expr(e)).transpose()?),
+                _ => return Err("SyntaxError: missing exception".into()),
+            },
             Stmt::Try(t) if !t.is_star => {
                 let mut handlers = vec![];
                 for h in &t.handlers {
@@ -629,5 +663,11 @@ enum Scope {
 pub fn parse(source: &str) -> Result<Vec<S>> {
     let parsed =
         ruff_python_parser::parse_module(source).map_err(|e| format!("SyntaxError: {e}"))?;
-    Ctx::default().block(&parsed.syntax().body, Scope::Module, false)
+    let mut line_starts = vec![0];
+    line_starts.extend(source.match_indices('\n').map(|(i, _)| i + 1));
+    Ctx {
+        hidden: 0,
+        line_starts,
+    }
+    .block(&parsed.syntax().body, Scope::Module, false)
 }

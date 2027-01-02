@@ -142,10 +142,15 @@ fn run(out: &mut impl Write) -> io::Result<ExitCode> {
         return Ok(usage("--stats requires execution"));
     }
 
+    let filename = if command.is_some() {
+        "<string>"
+    } else {
+        file.as_deref().filter(|p| *p != "-").unwrap_or("<stdin>")
+    };
     let source = if let Some(code) = command {
         code
-    } else if let Some(path) = file.filter(|p| p != "-") {
-        match fs::read_to_string(&path) {
+    } else if let Some(path) = file.as_deref().filter(|p| *p != "-") {
+        match fs::read_to_string(path) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("pyrs: cannot read {path:?}: {e}");
@@ -178,10 +183,13 @@ fn run(out: &mut impl Write) -> io::Result<ExitCode> {
             return Ok(ExitCode::FAILURE);
         }
     };
+    for (line, keyword) in code.finally_warnings() {
+        eprintln!("{filename}:{line}: SyntaxWarning: '{keyword}' in a 'finally' block");
+    }
     if mode == Mode::Bytecode {
         pyrs_bytecode::disassemble(&code, out)?;
     } else if mode == Mode::Run {
-        match pyrs_vm::execute_with_engine(&code, out, engine) {
+        match pyrs_vm::execute_with_source(&code, out, engine, filename, &source) {
             Ok(s) if stats => eprintln!(
                 "engine={engine:?} blocks={} guard_failures={} frames_reused={} jit_compiled={} jit_rejected={} jit_entries={} jit_bailouts={} jit_ns={}",
                 s.blocks_executed,

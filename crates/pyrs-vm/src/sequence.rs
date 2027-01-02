@@ -167,7 +167,7 @@ impl Slice {
     }
 }
 
-fn index(value: V<'_>, len: usize) -> Result<usize> {
+fn index(value: V<'_>, len: usize, message: &'static str) -> Result<usize> {
     let i = match value {
         V::Small(i) => i,
         V::Bool(b) => i64::from(b),
@@ -182,23 +182,26 @@ fn index(value: V<'_>, len: usize) -> Result<usize> {
         usize::try_from(i).ok()
     };
     pos.filter(|&n| n < len)
-        .ok_or_else(|| Kind::IndexError.error("index out of range"))
+        .ok_or_else(|| Kind::IndexError.error(message))
 }
 
 pub(super) fn get<'a>(heap: &mut Heap<'a>, container: V<'a>, idx: V<'a>) -> Result<V<'a>> {
     match container {
         V::Integers(a) => Ok(V::Small(
-            a.get(index(idx, a.len())?)
+            a.get(index(idx, a.len(), "array index")?)
                 .ok_or_else(|| Kind::IndexError.error("array index"))?,
         )),
         V::Floats(a) => Ok(V::Float(
-            a.get(index(idx, a.len())?)
+            a.get(index(idx, a.len(), "array index")?)
                 .ok_or_else(|| Kind::IndexError.error("array index"))?,
         )),
-        V::Dict(d) => d
+        V::Dict(d) => match d
             .get(idx.key()?)
             .map_err(|_| Fault::Unsupported("NaN key".into()))?
-            .ok_or_else(|| Kind::KeyError.error("missing key")),
+        {
+            Some(value) => Ok(value),
+            None => Err(Kind::KeyError.error(idx.repr(&mut Default::default(), 0)?)),
+        },
         V::List(l) if let V::Slice(bounds) = idx => {
             let slice = Slice::normalize(&bounds, l.len())?;
             Ok(V::List(
@@ -206,7 +209,7 @@ pub(super) fn get<'a>(heap: &mut Heap<'a>, container: V<'a>, idx: V<'a>) -> Resu
             ))
         }
         V::List(l) => l
-            .get(index(idx, l.len())?)
+            .get(index(idx, l.len(), "list index out of range")?)
             .ok_or_else(|| Kind::IndexError.error("list index")),
         V::Tuple(t) if let V::Slice(bounds) = idx => {
             let slice = Slice::normalize(&bounds, t.len())?;
@@ -215,7 +218,7 @@ pub(super) fn get<'a>(heap: &mut Heap<'a>, container: V<'a>, idx: V<'a>) -> Resu
             }
             Ok(V::Tuple(slice.indices().map(|i| t[i].clone()).collect()))
         }
-        V::Tuple(t) => Ok(t[index(idx, t.len())?].clone()),
+        V::Tuple(t) => Ok(t[index(idx, t.len(), "tuple index out of range")?].clone()),
         V::Str(s) if let V::Slice(bounds) = idx => {
             let chars: Vec<_> = s.chars().collect();
             let slice = Slice::normalize(&bounds, chars.len())?;
@@ -223,7 +226,7 @@ pub(super) fn get<'a>(heap: &mut Heap<'a>, container: V<'a>, idx: V<'a>) -> Resu
         }
         V::Char(c) => get(heap, V::Str(c.to_string()), idx),
         V::Str(s) => {
-            let pos = index(idx, s.chars().count())?;
+            let pos = index(idx, s.chars().count(), "string index out of range")?;
             Ok(V::Char(
                 s.chars()
                     .nth(pos)
@@ -237,13 +240,13 @@ pub(super) fn get<'a>(heap: &mut Heap<'a>, container: V<'a>, idx: V<'a>) -> Resu
 pub(super) fn set<'a>(container: V<'a>, idx: V<'a>, value: V<'a>) -> Result<()> {
     match container {
         V::Integers(a) => {
-            let pos = index(idx, a.len())?;
+            let pos = index(idx, a.len(), "array index")?;
             let n = as_integer(&value)?;
             a.set(pos, n);
             Ok(())
         }
         V::Floats(a) => {
-            let pos = index(idx, a.len())?;
+            let pos = index(idx, a.len(), "array index")?;
             a.set(pos, numeric::number(&value)?);
             Ok(())
         }
@@ -272,7 +275,7 @@ pub(super) fn set<'a>(container: V<'a>, idx: V<'a>, value: V<'a>) -> Result<()> 
             Err(Kind::TypeError.error("object does not support item assignment"))
         }
         V::List(l) => {
-            let pos = index(idx, l.len())?;
+            let pos = index(idx, l.len(), "list assignment index out of range")?;
             if !l.set(pos, value) {
                 return Err(Kind::IndexError.error("list index"));
             }

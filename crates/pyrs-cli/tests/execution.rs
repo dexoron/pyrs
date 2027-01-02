@@ -7,7 +7,13 @@ fn check(args: &[&str], status: i32, stdout: &str, err: &str) {
         .unwrap();
     assert_eq!(result.status.code(), Some(status));
     assert_eq!(result.stdout, stdout.as_bytes());
-    assert!(String::from_utf8_lossy(&result.stderr).starts_with(err));
+    let diagnostic = String::from_utf8_lossy(&result.stderr);
+    let message = if diagnostic.starts_with("Traceback (most recent call last):") {
+        diagnostic.lines().last().unwrap_or("")
+    } else {
+        &diagnostic
+    };
+    assert!(message.starts_with(err), "{diagnostic}");
     if err.is_empty() {
         assert!(result.stderr.is_empty())
     }
@@ -37,6 +43,97 @@ fn syntax_before_execution() {
 #[test]
 fn runtime_error() {
     check(&["-c", "print(1); 1/0"], 1, "1\n", "ZeroDivisionError:")
+}
+
+#[test]
+fn finally_warns_only_for_transfers_out_of_the_suite() {
+    let source =
+        "def f():\n try: return 1\n finally:\n  for i in range(2): break\n  return 3\nprint(f())";
+    let result = Command::new(env!("CARGO_BIN_EXE_pyrs"))
+        .args(["-c", source])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"3\n");
+    assert_eq!(
+        result.stderr,
+        b"<string>:5: SyntaxWarning: 'return' in a 'finally' block\n"
+    );
+}
+
+#[test]
+fn traceback_uses_original_locations_after_unwinding() {
+    let source = "def fail(x):\n    try:\n        return ('я', 1 // x)\n    except ArithmeticError as e:\n        raise\n    finally:\n        print('cleanup')\nprint(fail(0))";
+    for engine in ["--engine=vm", "--engine=adaptive"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_pyrs"))
+            .args([engine, "-c", source])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert_eq!(result.stdout, b"cleanup\n");
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(
+            error,
+            concat!(
+                "Traceback (most recent call last):\n",
+                "  File \"<string>\", line 8, in <module>\n",
+                "    print(fail(0))\n",
+                "          ^^^^^^^\n",
+                "  File \"<string>\", line 3, in fail\n",
+                "    return ('я', 1 // x)\n",
+                "                 ^^^^^^\n",
+                "ZeroDivisionError: division by zero\n",
+            )
+        );
+    }
+}
+
+#[test]
+fn traceback_distinguishes_implicit_explicit_and_suppressed_context() {
+    for (suffix, marker) in [
+        ("", Some("During handling of the above exception")),
+        (" from e", Some("The above exception was the direct cause")),
+        (" from None", None),
+    ] {
+        let source =
+            format!("try: 1/0\nexcept ZeroDivisionError as e: raise ValueError('bad'){suffix}");
+        let result = Command::new(env!("CARGO_BIN_EXE_pyrs"))
+            .args(["-c", &source])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        let diagnostic = String::from_utf8(result.stderr).unwrap();
+        assert!(diagnostic.ends_with("ValueError: bad\n"));
+        assert_eq!(
+            diagnostic.contains("ZeroDivisionError: division by zero"),
+            marker.is_some()
+        );
+        if let Some(marker) = marker {
+            assert!(diagnostic.contains(marker));
+        }
+    }
+}
+
+#[test]
+fn stdin_traceback_preserves_line_numbers_and_nested_expression() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pyrs"))
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"\nprint(\n    1 / 0\n)\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let diagnostic = String::from_utf8(output.stderr).unwrap();
+    assert!(diagnostic.contains("File \"<stdin>\", line 3, in <module>\n    1 / 0\n    ^^^^^"));
 }
 #[test]
 fn no_fallback() {

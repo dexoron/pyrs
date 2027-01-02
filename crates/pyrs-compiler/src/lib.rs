@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use pyrs_ast::{Expr, Stmt, Target};
-use pyrs_bytecode::{Code, Instruction as I};
+use pyrs_bytecode::{Binding, Code, Instruction as I};
 type Result<T> = std::result::Result<T, String>;
 fn emit(e: &Expr, out: &mut Code) -> Result<()> {
     let op = match e {
+        Expr::Located(span, inner) => {
+            out.locate(out.len(), *span);
+            emit(inner, out)?;
+            out.locate(out.len() - 1, *span);
+            return Ok(());
+        }
         Expr::Int(i) => i
             .parse()
             .map(I::Small)
@@ -155,8 +161,94 @@ struct Loop {
     iterator: bool,
     breaks: Vec<usize>,
 }
+fn leave(target: usize) -> I {
+    I::Leave {
+        target,
+        pop_iterator: false,
+    }
+}
+
+fn try_block(
+    body: &[Stmt],
+    handlers: &[pyrs_ast::Handler],
+    otherwise: &[Stmt],
+    final_body: &[Stmt],
+    out: &mut Code,
+    loops: &mut Vec<Loop>,
+) -> Result<()> {
+    let cleanup = out.len();
+    if !final_body.is_empty() {
+        out.push(I::Finally { start: 0, end: 0 });
+    }
+    if handlers.is_empty() {
+        block(body, out, loops)?;
+    } else {
+        let protected = out.len();
+        out.push(I::Try(0));
+        block(body, out, loops)?;
+        let success = out.len();
+        out.push(leave(0));
+        out[protected] = I::Try(out.len());
+        let mut exits = Vec::new();
+        for (index, handler) in handlers.iter().enumerate() {
+            let skip = if let Some(kind) = &handler.kind {
+                emit(kind, out)?;
+                out.push(I::MatchException);
+                let pc = out.len();
+                out.push(I::JumpFalse(0));
+                Some(pc)
+            } else {
+                if index + 1 != handlers.len() {
+                    return Err("SyntaxError: default 'except:' must be last".into());
+                }
+                None
+            };
+            let enter = out.len();
+            out.push(I::EnterHandler {
+                end: 0,
+                binding: None,
+            });
+            block(&handler.body, out, loops)?;
+            exits.push(out.len());
+            out.push(leave(0));
+            out[enter] = I::EnterHandler {
+                end: out.len(),
+                binding: handler.name.clone().map(Binding::Global),
+            };
+            if let Some(pc) = skip {
+                out[pc] = I::JumpFalse(out.len());
+            }
+        }
+        out.push(I::Propagate);
+        out[success] = leave(out.len());
+        block(otherwise, out, loops)?;
+        for pc in exits {
+            out[pc] = leave(out.len());
+        }
+    }
+    if !final_body.is_empty() {
+        let normal = out.len();
+        out.push(leave(0));
+        let start = out.len();
+        block(final_body, out, loops)?;
+        out.push(I::EndFinally);
+        out[cleanup] = I::Finally {
+            start,
+            end: out.len(),
+        };
+        out[normal] = leave(out.len());
+    }
+    Ok(())
+}
+
 fn block(body: &[Stmt], out: &mut Code, loops: &mut Vec<Loop>) -> Result<()> {
     for stmt in body {
+        let (stmt, location) = if let Stmt::Located(span, inner) = stmt {
+            out.locate(out.len(), *span);
+            (inner.as_ref(), Some(*span))
+        } else {
+            (stmt, None)
+        };
         match stmt {
             Stmt::Pass => {}
             Stmt::Import(module, alias)
@@ -203,13 +295,13 @@ fn block(body: &[Stmt], out: &mut Code, loops: &mut Vec<Loop>) -> Result<()> {
             Stmt::Break | Stmt::Continue => {
                 let current = loops.last_mut().ok_or("SyntaxError: outside loop")?;
                 if matches!(stmt, Stmt::Break) {
-                    if current.iterator {
-                        out.push(I::Pop)
-                    }
                     current.breaks.push(out.len());
-                    out.push(I::Jump(0))
+                    out.push(I::Leave {
+                        target: 0,
+                        pop_iterator: current.iterator,
+                    })
                 } else {
-                    out.push(I::Jump(current.start))
+                    out.push(leave(current.start))
                 }
             }
             Stmt::Eval(e) => {
@@ -218,54 +310,34 @@ fn block(body: &[Stmt], out: &mut Code, loops: &mut Vec<Loop>) -> Result<()> {
             }
             Stmt::Return(e) => {
                 emit(e, out)?;
+                if let Some(span) = location {
+                    out.locate(out.len(), span);
+                }
                 out.push(I::Return)
             }
             Stmt::Raise(Some(e)) => {
                 emit(e, out)?;
+                if let Some(span) = location {
+                    out.locate(out.len(), span);
+                }
                 out.push(I::Raise)
             }
-            Stmt::Try(body, handlers, otherwise, final_body) if final_body.is_empty() => {
-                let start = out.len();
-                let depth = loops.iter().filter(|l| l.iterator).count();
-                out.push(I::Try { end: 0, depth });
-                block(body, out, loops)?;
-                let end = out.len();
-                out[start] = I::Try { end, depth };
-                out.push(I::Jump(0));
-                let mut exits = Vec::new();
-                for handler in handlers {
-                    if handler.name.is_some() {
-                        return Err("NotImplementedError: exception binding".into());
-                    }
-                    let skip = match &handler.kind {
-                        Some(Expr::Name(name)) => {
-                            out.push(I::Load(name.clone()));
-                            out.push(I::MatchException);
-                            let pc = out.len();
-                            out.push(I::JumpFalse(0));
-                            Some(pc)
-                        }
-                        None => None,
-                        _ => return Err("NotImplementedError: exception handler type".into()),
-                    };
-                    out.push(I::Pop);
-                    block(&handler.body, out, loops)?;
-                    exits.push(out.len());
-                    out.push(I::Jump(0));
-                    if let Some(pc) = skip {
-                        out[pc] = I::JumpFalse(out.len());
-                    }
+            Stmt::Raise(None) => out.push(I::Reraise),
+            Stmt::RaiseFrom(exception, cause) => {
+                emit(exception, out)?;
+                emit(cause, out)?;
+                if let Some(span) = location {
+                    out.locate(out.len(), span);
                 }
-                out.push(I::Raise);
-                out[end] = I::Jump(out.len());
-                block(otherwise, out, loops)?;
-                for pc in exits {
-                    out[pc] = I::Jump(out.len());
-                }
+                out.push(I::RaiseFrom);
+            }
+            Stmt::Try(body, handlers, otherwise, final_body) => {
+                try_block(body, handlers, otherwise, final_body, out, loops)?;
             }
             Stmt::Def(f) if f.decorators.is_empty() => {
                 let (n, args) = (&f.name, &f.params);
                 let mut code = compile(&f.body)?;
+                code.name = f.name.clone();
                 // Python binds a name throughout the function, even before its first assignment.
                 let mut names: std::collections::HashMap<_, _> = args
                     .iter()
@@ -278,14 +350,24 @@ fn block(body: &[Stmt], out: &mut Code, loops: &mut Vec<Loop>) -> Result<()> {
                 {
                     return Err("SyntaxError: duplicate argument in function definition".into());
                 }
-                for ins in &code {
-                    if let I::Store(name) = ins {
+                for ins in code.iter() {
+                    if let I::Store(name)
+                    | I::EnterHandler {
+                        binding: Some(Binding::Global(name)),
+                        ..
+                    } = ins
+                    {
                         let slot = names.len();
                         names.entry(name.clone()).or_insert(slot);
                     }
                 }
-                for ins in &mut code {
+                for ins in code.iter_mut() {
                     match ins {
+                        I::EnterHandler { binding, .. } => {
+                            if let Some(Binding::Global(name)) = binding {
+                                *binding = Some(Binding::Local(names[name]));
+                            }
+                        }
                         I::Load(name) | I::Store(name) => {
                             if let Some(&slot) = names.get(name) {
                                 *ins = if matches!(ins, I::Load(_)) {
@@ -298,6 +380,11 @@ fn block(body: &[Stmt], out: &mut Code, loops: &mut Vec<Loop>) -> Result<()> {
                         _ => {}
                     }
                 }
+                let mut local_names = vec![String::new(); names.len()];
+                for (name, slot) in &names {
+                    local_names[*slot] = name.clone();
+                }
+                code.set_locals(local_names);
                 for default in &f.defaults {
                     emit(default, out)?;
                 }
@@ -353,7 +440,10 @@ fn block(body: &[Stmt], out: &mut Code, loops: &mut Vec<Loop>) -> Result<()> {
                 let current = loops.pop().expect("loop pushed before compiling its body");
                 block(otherwise, out, loops)?;
                 for pc in current.breaks {
-                    out[pc] = I::Jump(out.len())
+                    out[pc] = I::Leave {
+                        target: out.len(),
+                        pop_iterator: current.iterator,
+                    };
                 }
             }
             _ => return Err("NotImplementedError: statement in compiler".into()),
@@ -362,7 +452,7 @@ fn block(body: &[Stmt], out: &mut Code, loops: &mut Vec<Loop>) -> Result<()> {
     Ok(())
 }
 pub fn compile(body: &[Stmt]) -> Result<Code> {
-    let mut code = vec![];
+    let mut code = Code::new("<module>");
     block(body, &mut code, &mut vec![])?;
     code.extend([I::None, I::Return]);
     Ok(code)

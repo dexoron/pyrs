@@ -73,7 +73,7 @@ pub(super) fn integer(value: &V<'_>) -> Result<BigInt> {
 
 pub(super) fn float_op<'a>(a: f64, op: Op, b: f64) -> Result<V<'a>> {
     if b == 0.0 && matches!(op, Op::Div | Op::FloorDiv | Op::Mod) {
-        return Err(Kind::ZeroDivisionError.error("float division by zero"));
+        return Err(Kind::ZeroDivisionError.error("division by zero"));
     }
     Ok(match op {
         Op::Add => V::Float(a + b),

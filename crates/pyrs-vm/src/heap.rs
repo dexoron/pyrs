@@ -13,6 +13,13 @@ pub(super) fn collect<'a, 'f>(
     for frame in frames {
         pending.extend(frame.locals.iter().flatten().cloned());
         pending.extend(frame.stack.iter().cloned());
+        pending.extend(
+            frame
+                .blocks
+                .iter()
+                .filter_map(|block| block.pending_return())
+                .cloned(),
+        );
     }
     let mut live = HashSet::new();
     while let Some(value) = pending.pop() {

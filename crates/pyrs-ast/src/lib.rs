@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The py.rs syntax tree. Parser types never leak past `pyrs-parser`.
 
+/// One-based lines and zero-based UTF-8 byte columns. The end is exclusive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub line: usize,
+    pub column: usize,
+    pub end_line: usize,
+    pub end_column: usize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Op {
     Add,
@@ -68,6 +77,7 @@ pub struct Comprehension {
 
 #[derive(Debug, Clone)]
 pub enum Expr {
+    Located(Span, Box<Expr>),
     Int(String),
     Float(f64),
     Str(String),
@@ -124,6 +134,7 @@ pub struct Handler {
 
 #[derive(Debug, Clone)]
 pub enum Stmt {
+    Located(Span, Box<Stmt>),
     /// `a = b = value`
     Assign(Vec<Target>, Expr),
     AugAssign(Target, Op, Expr),
@@ -140,6 +151,7 @@ pub enum Stmt {
     Nonlocal(Vec<String>),
     Try(Vec<Stmt>, Vec<Handler>, Vec<Stmt>, Vec<Stmt>),
     Raise(Option<Expr>),
+    RaiseFrom(Expr, Expr),
     Assert(Expr, Option<Expr>),
     /// `import a.b as c`: module path and binding.
     Import(String, Option<String>),
