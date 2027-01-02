@@ -4,6 +4,8 @@ See the [combined GNU, musl and linker benchmarks](docs/linkers.md) (Russian).
 
 Python, reimplemented in Rust. [Русский](README_ru.md)
 
+[Development roadmap](ROADMAP.md) · [Python 3.14 compatibility matrix](PYTHON_COMPATIBILITY.md) (Russian)
+
 Experimental work toward Preview 1. The [CPython target](upstream.toml) identifies the test oracle. Only a small subset runs today.
 
 [Collatz comparison across eight Python configurations](docs/collatz.md) (Russian). The VM supports integer //, %, &, >>, simple name +=, conditional expressions and basic tuples.
@@ -29,7 +31,7 @@ Run `benchmark/run.sh --quick --tests collatz fibonacci --only pyrs cp314`. The 
 
 The benchmark runner checks the selected workloads against CPython 3.14.11 before timing. Set `CP314` to the pinned interpreter if automatic discovery selects another version. The separate `tests/compatibility.py` suite reports the fraction of 30 fixed language probes matching CPython per engine. Unsupported programs count toward the total.
 
-Lists and insertion-ordered dictionaries support nested values, shared references and cycles. The VM collects unreachable cycles during execution. Slices copy references, and recursive output uses Python's ellipsis markers. Dictionary keys and set elements currently use scalar values. The VM supports `iter`, `next`, dictionary views, mixed integer/float comparisons and float floor division and remainder. Built-in exports support direct calls and `from ... import ...` for math.sqrt, json.loads, re.finditer and the pyrs arrays. JSON objects retain input key order. See the [roadmap](docs/plan-ru.md) and [design record](docs/adr/0007-objects-ru.md) in Russian.
+Lists and insertion-ordered dictionaries support nested values, shared references and cycles. The VM collects unreachable cycles during execution. Slices copy references, and recursive output uses Python's ellipsis markers. Dictionary keys and set elements currently use scalar values. The VM supports `iter`, `next`, dictionary views, mixed integer/float comparisons and float floor division and remainder. Built-in exports support direct calls and `from ... import ...` for math.sqrt, json.loads, re.finditer and the pyrs arrays. JSON objects retain input key order. See the [development history](docs/plan-ru.md) and [design record](docs/adr/0007-objects-ru.md) in Russian.
 
 ## Build and run
 
